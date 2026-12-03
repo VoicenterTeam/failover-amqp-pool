@@ -36,7 +36,8 @@ function warn(value) {
 }
 
 // The pool's private hook on a Channel: a function it sets under this key, called with true for
-// an ack and false for a nack. Not an event, so an app cannot listen to it.
+// an ack and false for a nack, and with the entry that was published. Not an event, so an app
+// cannot listen to it.
 const CONFIRM_HOOK = Symbol('confirmHook');
 
 class Channel extends EventEmitter {
@@ -404,7 +405,7 @@ class Channel extends EventEmitter {
       // the pool counts the broker's nacks in a row (#107). Its hook runs after the hand-back,
       // and a throw is a process warning: it never reaches amqplib's callback
       try {
-        this[CONFIRM_HOOK]?.(!err);
+        this[CONFIRM_HOOK]?.(!err, entry);
       } catch (hookError) {
         warn(hookError);
       }

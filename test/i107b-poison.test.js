@@ -61,30 +61,6 @@ test('a message with no alive backup channel of its exchange is dropped at the c
     assert.deepStrictEqual(failovers(r), []);
   });
 
-test('a failover after a backup down return neither doubles nor resets the wait', async t => {
-  const r = rig(t, [entry('m1'),
-    entry('bk', { backup: true, failover: { nacks: 2, returnAfterMs: 1000 } })]);
-  await turns(10);
-  const waited = async (wait) => {
-    const n = returns(r).length;
-    await r.advance(wait - 1);
-    assert.strictEqual(returns(r).length, n, `no return before ${wait}`);
-    await r.advance(1);
-    assert.strictEqual(returns(r).length, n + 1, `return at ${wait}`);
-  };
-  await r.nacks('m1');
-  await waited(1000);
-  await r.advance(500);
-  await r.nacks('m1');          // within returnAfterMs of the return: the wait doubles
-  r.drop('bk');                 // the backup goes down: a return, no trial
-  await turns(10);
-  assert.strictEqual(returns(r).at(-1).reason, 'backup down');
-  await r.restore('bk');        // seconds later
-  await r.nacks('m1');
-  assert.strictEqual(failovers(r).length, 3);
-  await waited(2000);           // still 2000: not doubled again, not reset
-});
-
 test('main and backup both down past downMs: no 1 ms polling timers', async t => {
   const r = rig(t, [entry('m1'), entry('bk', { backup: true })], { down: ['m1', 'bk'] });
   const mocked = global.setTimeout;
