@@ -293,11 +293,17 @@ declare namespace AMQPPool {
         timeout?: number,
         /** Shown in the broker's connection list, suffixed with the hostname */
         connection_name?: string,
-        /** Connection reconnect interval, and the first wait before retrying a failed
-         *  channel create (ms, default 1500) */
+        /** The lowest wait before the first reconnect, and before the first retry of a failed
+         *  channel create; each later wait at least doubles (ms, default 1500) */
         reconnectInterval?: number,
-        /** Ceiling for the channel create retry wait, which doubles per consecutive
-         *  failure (ms, default 30000) */
+        /** Ceiling for the reconnect wait (ms, default 60000) */
+        reconnectMaxInterval?: number,
+        /** Each retry wait varies by up to this fraction either way, 0 to 1 (default 0.25).
+         *  0 gives exact doubling; with reconnectMaxInterval equal to reconnectInterval, a
+         *  fixed wait. */
+        retryJitter?: number,
+        /** Ceiling for the channel create retry wait, which grows per consecutive failure
+         *  (ms, default 60000) */
         channelRetryMaxInterval?: number
     }
 
