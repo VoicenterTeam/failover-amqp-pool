@@ -159,6 +159,7 @@ class AMQPPool extends EventEmitter {
   #returnedAt = null;
   #channelDown = new Map();  // channel -> when it went down
   #channelAlerted = new Set();
+  #backed = false;           // a connection with backup: true was ever added
   #wake = null;              // the unref'd timer that evaluates the deadlines without a publish
   #wakeAt = null;
 
@@ -215,7 +216,7 @@ class AMQPPool extends EventEmitter {
   // not tried again in it, so its later entries keep their order, and the pass reports only its
   // first failure. The pass's events go out once the cache holds its result.
   #retry() {
-    this.#watch();
+    if (this.#backed) this.#watch();
     const cache = this.msgCache;
     if (cache.length === 0 || this.getAllChannels().length === 0) return;
     const pass = { failed: new Set(), reported: false };
@@ -347,7 +348,7 @@ class AMQPPool extends EventEmitter {
   // for a publish() call.
   #attempt(entry, pass, notes) {
     const { filter, props } = entry;
-    this.#watch();
+    if (this.#backed) this.#watch();
     const channels = this.#candidates();
     if (typeof filter == 'function') {
       let targets;
@@ -482,9 +483,15 @@ class AMQPPool extends EventEmitter {
     }
     if (this.#stopped) return;
     const notes = [];
-    for (const entry of entries) {
-      const drop = channel.isClosed ? 'channel is closed'
+    for (let entry of entries) {
+      let drop = channel.isClosed ? 'channel is closed'
         : entry.refusals > MAX_RESENDS ? 'refused too many times' : null;
+      // with a backup alive, a main message at the cap is not lost: the publisher fails over
+      // and the message moves with its count reset (#107)
+      if (drop === 'refused too many times' && this.#rescue(channel, notes)) {
+        drop = null;
+        entry = { ...entry, refusals: 0 };
+      }
       if (!drop) {
         const cached = { ...entry, filter: this.#onlyChannel(channel, entry.props) };
         this.#handedBy.set(cached, channel);
@@ -500,6 +507,21 @@ class AMQPPool extends EventEmitter {
       notes.push(['info', info]);
     }
     this.#tell(notes);
+  }
+
+  // True when a message refused too many times on this channel is kept instead of dropped: the
+  // channel is a main one, a backup channel is alive, and the publisher is (or now is) failed over
+  #rescue(channel, notes) {
+    if (!this.#hasBackup() || this.#isBackup(channel.connection) || !this.#backupAlive()) {
+      return false;
+    }
+    if (!this.#failedOver) {
+      const now = Date.now();
+      this.#observeMain(now);
+      this.#failover('refusals', now, this.#failoverOptions(), notes, {});
+      this.#arm(now);
+    }
+    return true;
   }
 
   #notify(notes) {
@@ -534,7 +556,12 @@ class AMQPPool extends EventEmitter {
       if (!this.getAllChannels().includes(channel)) return [];
       if (!channel.isClosed) {
         const other = this.#counterpart(channel, alive);
-        return other ? [other] : null;
+        if (other) return [other];
+        // after the return, a backup hand-back with no main counterpart goes out on its own
+        // channel, if that is alive: it would wait for the next failover otherwise
+        const stranded = this.#hasBackup() && this.#isBackup(channel.connection) &&
+          !this.#failedOver && channel.isAlive;
+        return stranded ? [channel] : null;
       }
       this.#dropForClosed(channel, props);
       return [];
@@ -600,7 +627,7 @@ class AMQPPool extends EventEmitter {
   }
 
   #hasBackup() {
-    return this.connections.some(connection => this.#isBackup(connection));
+    return this.#backed;
   }
 
   // From the first backup connection that sets `failover`, read as backoff.js reads its options
@@ -636,13 +663,18 @@ class AMQPPool extends EventEmitter {
       return;
     }
     const options = this.#failoverOptions();
-    if (++this.#nacks < options.nacks) return;
+    if (++this.#nacks < options.nacks || !this.#backupAlive()) return;
     const now = Date.now();
     const alerts = [];
     this.#observeMain(now);
     this.#failover('nacks', now, options, alerts, { nacks: options.nacks });
     this.#arm(now);
     this.#tell(alerts);
+  }
+
+  #backupAlive() {
+    return this.connections.some(c =>
+      this.#isBackup(c) && c.alive && c.channels.some(channel => channel.isAlive));
   }
 
   // Records whether a main channel is alive now, and since when
@@ -674,13 +706,14 @@ class AMQPPool extends EventEmitter {
     }]);
   }
 
-  #return(now, alerts) {
+  // A return because the backup is down is no trial: it does not count toward the doubling
+  #return(now, alerts, reason) {
     alerts.push(['alert', {
-      type: 'publisher return', afterMs: now - this.#failoverAt, from: this.#urls(true),
-      to: this.#urls(false), note: RETURN_NOTE
+      type: 'publisher return', ...(reason && { reason }), afterMs: now - this.#failoverAt,
+      from: this.#urls(true), to: this.#urls(false), note: RETURN_NOTE
     }]);
     this.#failedOver = false;
-    this.#returnedAt = now;
+    if (!reason) this.#returnedAt = now;
     this.#nacks = 0;
   }
 
@@ -713,11 +746,14 @@ class AMQPPool extends EventEmitter {
     if (this.#hasBackup()) {
       const alive = this.#observeMain(now);
       const options = this.#failoverOptions();
+      const backupAlive = this.#backupAlive();
       if (!this.#failedOver) {
         const downFor = now - this.#mainDownSince;
-        if (!alive && downFor >= options.downMs) {
+        if (!alive && backupAlive && downFor >= options.downMs) {
           this.#failover('down', now, options, alerts, { downMs: downFor });
         }
+      } else if (alive && !backupAlive) {
+        this.#return(now, alerts, 'backup down');
       } else if (alive && now - this.#returnFrom() >= this.#returnWait) {
         this.#return(now, alerts);
       }
@@ -739,8 +775,10 @@ class AMQPPool extends EventEmitter {
     }
     if (this.#hasBackup()) {
       if (!this.#failedOver) {
-        if (this.#mainDownSince !== null) {
-          at = Math.min(at, this.#mainDownSince + this.#failoverOptions().downMs);
+        // past due with no backup alive: a backup coming up wakes #watch by its events
+        const due = this.#mainDownSince + this.#failoverOptions().downMs;
+        if (this.#mainDownSince !== null && (due > now || this.#backupAlive())) {
+          at = Math.min(at, due);
         }
       } else if (this.#mainAliveSince !== null) {
         at = Math.min(at, this.#returnFrom() + this.#returnWait);
@@ -836,6 +874,7 @@ class AMQPPool extends EventEmitter {
   createConnection(url, connectionConfig){
     this.#assertRunning();
     let connection = new Connection(url, connectionConfig);
+    if (this.#isBackup(connection)) this.#backed = true;
     this.#forward(connection, [
       ['close', () => connection.safeUrl],
       ['error'],
@@ -860,7 +899,7 @@ class AMQPPool extends EventEmitter {
       ['ready'], ['recreated'], ['close'], ['error'], ['channelMessage'], ['info']
     ]);
     this.#wire(channel, 'unconfirmed', entries => this.#unconfirmed(channel, entries));
-    this.#wire(channel, 'confirm', ok => this.#onConfirm(channel, ok));
+    channel[Channel.CONFIRM_HOOK] = ok => this.#onConfirm(channel, ok);
     for (const event of ['ready', 'recreated', 'close', 'error']) {
       this.#wire(channel, event, () => this.#watch());
     }
