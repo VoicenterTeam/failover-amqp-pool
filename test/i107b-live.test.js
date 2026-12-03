@@ -58,7 +58,9 @@ test('live: 20 nacks on main move the publisher to the backup vhost', { skip }, 
   pool.on('error', () => {});
   pool.on('alert', a => alerts.push(a));
   t.after(() => pool.stop({ confirmTimeout: 1000, closeTimeout: 2000 }));
-  pool.start(200);
+  // a 2 s tick: the 20 first-send nacks (about 1 s of publishes) come before any message can
+  // reach the 5-refusal cap, so the failover reason is 'nacks' and not 'refusals'
+  pool.start(2000);
   for (let i = 0; i < 100 && pool.getAliveChannels().length < 2; i++) await sleep(100);
   assert.strictEqual(pool.getAliveChannels().length, 2, 'both vhosts connected');
   for (let i = 0; i < 40 && alerts.length === 0; i++) {
