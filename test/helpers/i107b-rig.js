@@ -20,6 +20,11 @@ class BrokerChannel extends FakeAmqpChannel {
     this.confirms.push(cb);
     return true;
   }
+  sendToQueue(queue, content, options, cb) {
+    this.published.push({ exchange: '', routingKey: queue, options, msg: content.toString() });
+    this.confirms.push(cb);
+    return true;
+  }
   fail() { return Promise.reject(Object.assign(new Error('406'), { code: 406 })); }
   checkExchange(name) { return this.host.failCreate ? this.fail() : super.checkExchange(name); }
   checkQueue(queue) {

@@ -64,6 +64,7 @@ class Channel extends EventEmitter {
   #confirmWaiters = new Set();   // waitConfirmed() calls, each settled once nothing is held
   #attempts = 0;   // the re-send count resend() gives the send in progress
   #refusals = 0;   // the refusal count resend() carries on to the send in progress
+  #mark;           // the pool's refusal mark resend() carries on, as refusals: left out if unset
   constructor(connection, channelConfig) {
     super();
     this.hash = hash(channelConfig)
@@ -418,6 +419,9 @@ class Channel extends EventEmitter {
     pending?.add(entry);
     return result;
   }
+  #markField(){
+    return this.#mark === undefined ? {} : { mark: this.#mark };
+  }
   // Sends a handed-back entry again, as publish() or sendToQueue() sent it the first time, and
   // throws as they do. Its next hand-back carries attempts + 1, so the pool can cap re-publishes
   // per message.
@@ -429,12 +433,14 @@ class Channel extends EventEmitter {
     }
     this.#attempts = (Number.isInteger(entry.attempts) ? entry.attempts : 0) + 1;
     this.#refusals = Number.isInteger(entry.refusals) ? entry.refusals : 0;
+    this.#mark = entry.mark;
     try {
       if (method === 'publish') return this.publish(entry.msg, entry.topic, entry.props);
       return this.sendToQueue(entry.queue, entry.msg, entry.props);
     } finally {
       this.#attempts = 0;
       this.#refusals = 0;
+      this.#mark = undefined;
     }
   }
   // Runs what follows a send. A listener's throw is reported as 'error', or with no 'error'
@@ -556,7 +562,7 @@ class Channel extends EventEmitter {
         const named = this.#exchangeName(options);
         const entry = {
           method: 'publish', msg, topic, props: { ...options }, attempts: this.#attempts,
-          refusals: this.#refusals
+          refusals: this.#refusals, ...this.#markField()
         };
         try {
           this.#sendTracked(entry, confirmed =>
@@ -742,7 +748,7 @@ class Channel extends EventEmitter {
     }
     const entry = {
       method: 'sendToQueue', queue, msg, props: options && { ...options },
-      attempts: this.#attempts, refusals: this.#refusals
+      attempts: this.#attempts, refusals: this.#refusals, ...this.#markField()
     };
     const content = Buffer.from(msg)
     // the default exchange has no name; telemetry names it amq.default

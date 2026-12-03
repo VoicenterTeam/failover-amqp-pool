@@ -154,7 +154,6 @@ class AMQPPool extends EventEmitter {
   #failoverAt = 0;
   #nacks = 0;                // broker nacks in a row from main channels, first sends only
   #acks = 0;                 // main acks, ever
-  #marks = new Map();        // messageId -> #acks at the message's first refusal on main
   #mainDownSince = null;     // since when no main channel has been alive
   #mainAliveSince = null;    // since when one has, without a break
   #returnWait = null;        // how long main must stay alive before the next return, ms
@@ -260,7 +259,6 @@ class AMQPPool extends EventEmitter {
     clearInterval(this.interval);
     clearTimeout(this.#wake);
     this.#wake = null;
-    this.#marks.clear();
     process.off('SIGINT', this.#onSigint);
     this.#unwatch();
     await this.#waitConfirmed(confirmTimeout);
@@ -489,18 +487,20 @@ class AMQPPool extends EventEmitter {
     const notes = [];
     const watched = this.#hasBackup() && !this.#isBackup(channel.connection);
     for (let entry of entries) {
-      const id = watched ? entry.props?.messageId : undefined;
-      // the main ack count at the message's first refusal: the rescue needs it unchanged
-      if (id && entry.refusals > 0 && !this.#marks.has(id)) this.#marks.set(id, this.#acks);
+      // the main ack count at the message's first refusal, on the entry like its refusals: the
+      // rescue needs it unchanged
+      if (watched && entry.refusals > 0 && entry.mark === undefined) {
+        entry = { ...entry, mark: this.#acks };
+      }
       let drop = channel.isClosed ? 'channel is closed'
         : entry.refusals > MAX_RESENDS ? 'refused too many times' : null;
       // with a backup alive, a main message at the cap is not lost: the publisher fails over
       // and the message moves with its count reset (#107)
-      if (drop === 'refused too many times' && this.#rescue(channel, id, notes)) {
+      if (drop === 'refused too many times' && this.#rescue(channel, entry, notes)) {
         drop = null;
-        entry = { ...entry, refusals: 0 };
+        const { mark, ...rest } = entry;
+        entry = { ...rest, refusals: 0 };
       }
-      if (id && (drop || entry.refusals === 0)) this.#marks.delete(id);
       if (!drop) {
         const cached = { ...entry, filter: this.#onlyChannel(channel, entry.props) };
         this.#handedBy.set(cached, channel);
@@ -524,11 +524,9 @@ class AMQPPool extends EventEmitter {
   // mark); and an alive backup channel with its exchange can take it. A message that one queue
   // always refuses while main acks the rest is dropped, as without a backup. The publisher is
   // (or now is) failed over.
-  #rescue(channel, id, notes) {
+  #rescue(channel, entry, notes) {
     if (!this.#hasBackup() || this.#isBackup(channel.connection)) return false;
-    if (!this.#failedOver && (id === undefined || this.#marks.get(id) !== this.#acks)) {
-      return false;
-    }
+    if (!this.#failedOver && entry.mark !== this.#acks) return false;
     const name = channel.exchange?.name;
     const takes = name != null && this.connections.some(c => this.#isBackup(c) && c.alive &&
       c.channels.some(other => other.isAlive && other.exchange?.name === name));
@@ -679,8 +677,6 @@ class AMQPPool extends EventEmitter {
     if (ok) {
       this.#acks++;
       this.#nacks = 0;
-      const id = entry?.props?.messageId;
-      if (id) this.#marks.delete(id);
       return;
     }
     if (this.#failedOver || entry?.attempts > 0) return;
