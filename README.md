@@ -504,7 +504,9 @@ least one backup channel is alive (a standby that is down is never failed over t
   on `start()`'s tick, and by an unref'd timer, so it works with no publishes.
 - A message refused on a main channel reaches the 5-refusal cap while main is failing broadly:
   the pool has seen no main ack since the message's first refusal (or the publisher is already
-  failed over), and a backup channel with the message's exchange is alive. It is not dropped: the
+  failed over), and a backup channel with the message's exchange is alive. The pool marks the
+  main ack count on the message's own entry at its first refusal, as it carries the refusal
+  count, so this holds for any `messageId` (shared or missing) and for `sendToQueue()` too. It is not dropped: the
   publisher fails over (alert reason `'refusals'`) and the message moves to that backup channel
   with its refusal count reset. This keeps a slow publisher from losing messages before 20 nacks
   pile up. A message that main alone keeps refusing while it acks the rest (one full queue), or
