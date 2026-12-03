@@ -469,6 +469,102 @@ There is no limit on the attempts, and the pool never closes a connection or exi
 The count starts over only after a connect that has stayed up 30 s. To keep the old fixed wait,
 set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
 
+## Backup broker (publishing only)
+
+Mark a connection with `backup: true` and the pool publishes on it only when the main brokers
+(the connections without the mark) fail. Without a backup connection nothing here applies, and
+the pool behaves as before, including the drop of a message the broker refused more than 5
+times.
+
+```javascript
+const amqp = new AMQPPool([
+  { connection: { host: 'main.example', port: 5672 }, channels: [{ exchange: { name: 'events' } }] },
+  {
+    connection: {
+      host: 'backup.example', port: 5672, backup: true,
+      failover: { nacks: 20, downMs: 30000, returnAfterMs: 60000 }   // the defaults
+    },
+    channels: [{ exchange: { name: 'events' } }]
+  }
+]);
+```
+
+In normal mode a publish uses the alive channels of the main connections only, whatever the
+filter: `'rr'`, the default (the first channel), `'all'` and a filter function all see that
+list. In failover mode they see the alive channels of the backup connections only.
+`getAliveChannels()` still lists every alive channel.
+
+**Triggers.** Publishing moves to the backup when either holds:
+
+- `nacks` broker nacks in a row (default 20) from main channels. An ack from a main channel
+  resets the count.
+- No main channel has been alive for `downMs` (default 30000 ms). It is checked on a publish,
+  on `start()`'s tick, and by an unref'd timer, so it works with no publishes.
+
+`failover` is read from the first backup connection in the config that sets it.
+
+**The moving cache.** A message cached for a main channel (a nack handed it back, or the
+channel was down) goes, in failover mode, to the first alive backup channel with the same
+exchange name. With none, it stays cached for the main channel. After the return, a message
+cached for a backup channel moves to the main channel with the same exchange the same way. The
+re-send cap is unchanged: a message the broker refused more than 5 times is dropped.
+
+**Return.** Once a main channel has been alive without a break for `returnAfterMs` (default
+60000 ms), publishing goes back to main by itself and the pool emits a `'publisher return'`
+alert. There is no setting to hold it on the backup. The pool never disconnects or gives up,
+and an alert never ends the retrying.
+
+A nack failover leaves main's channel alive (a broker that rejects every publish keeps its
+channels open), so a return is a trial. If the next failover comes within `returnAfterMs` of a
+return, the next return waits twice as long, and so on up to 16 times `returnAfterMs`. After
+main has stayed in use for `returnAfterMs` with no failover, the wait is `returnAfterMs` again.
+
+**Messages stay on the backup.** What was published on the backup stays in its queues after the
+return, and the `'publisher return'` alert says so. Moving it back is a shovel on the broker,
+outside this package.
+
+**Consumers never fail over.** A consumer keeps retrying its main broker, with the retry
+backoff; if it moved and the publisher later returned, messages on the backup would be
+stranded. A channel with `autoConsume: true` on a backup connection makes the constructor or
+`addConnection()` throw a `TypeError` that names the queue, and `consume()` on a backup
+channel emits `'error'` `{ message: 'consume refused on a backup connection', channelId,
+queue }` and does not consume. A backup channel still declares its exchange, queue and binding
+as configured, so what is published to it is kept.
+
+## Alerts
+
+`'alert'` is for an operator. It only reports: a listener that throws becomes a process
+warning, and retrying, failover and the return go on. No payload holds a username or password;
+`url` and the url lists are the connections' credential-free urls.
+
+```javascript
+amqp.on('alert', (alert) => {
+  switch (alert.type) {
+    case 'channel down':        // { channelId, queue, exchange, url, downMs }
+    case 'publisher failover':  // { reason: 'nacks' | 'down', nacks?, downMs?, from, to }
+    case 'publisher return':    // { afterMs, from, to, note }
+      notifyTheTeam(alert);
+  }
+});
+```
+
+- `'channel down'`: a channel has been down for 30 s. Once per outage per channel, with or
+  without a backup.
+- `'publisher failover'`: publishing moved to the backup (`from` the main urls, `to` the backup
+  urls).
+- `'publisher return'`: publishing went back to main; `afterMs` is how long it was on the
+  backup. `note` says that messages published on the backup may remain there.
+
+A channel that cannot be re-created while its connection stays open is not a connection event:
+`amqp_pool.connection.reconnects` does not move. Alert on the channel count instead:
+
+```
+amqp_pool.channel.count{amqp_pool.state="down"} > 0
+```
+
+Measured on 4.2.0, a broker stall showed one channel moving from alive to down for the whole
+stall.
+
 ## Full Configuration Options
 
 ```javascript
@@ -485,7 +581,9 @@ set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
     reconnectInterval: 1500,    // Lowest possible wait n is this times 2^(n-1), up to the cap
     reconnectMaxInterval: 60000, // Ceiling for the reconnect wait
     retryJitter: 0.25,          // Each wait varies by up to this fraction either way (0 up to, not including, 1; 0 is exact doubling)
-    channelRetryMaxInterval: 60000 // Ceiling for the channel create retry wait
+    channelRetryMaxInterval: 60000, // Ceiling for the channel create retry wait
+    backup: false,              // true: a backup broker, publishing only (see Backup broker)
+    failover: { nacks: 20, downMs: 30000, returnAfterMs: 60000 } // read from a backup connection
   },
   channel: {
     prefetch: 1,                // Channel prefetch count
