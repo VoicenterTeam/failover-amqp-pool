@@ -13,6 +13,55 @@ A robust AMQP client with connection pooling, automatic failover, and Winston tr
 - Configurable queue and exchange settings
 - Flexible message consumption patterns
 
+## Changes in 4.3.0
+
+Reconnect timing changes for every user. Read the first point before you upgrade.
+
+- **Retry waits back off with jitter, and never give up** (#107, #109, #110).
+  - **Reconnect:** a reconnect after a failed connect or a closed connection no longer waits a fixed
+    1.5 s. The wait doubles with each consecutive failure and varies by `retryJitter` (default
+    0.25): about 1.5 to 2.5 s, 3 to 5, 6 to 10, 12 to 20, 24 to 40, then 36 to 60 s. After a broker
+    comes back from a long outage, the reconnect can come up to 60 s later than on 4.2.0. It is
+    never below `reconnectInterval`.
+  - **Channel create retry:** it already doubled from 1.5 s on 4.2.0. Three things change: it now
+    carries the same jitter; its cap, `channelRetryMaxInterval`, defaults to 60000 instead of 30000;
+    and its count starts over only after a create has stayed up for 30 s, where 4.2.0 started over
+    on any successful create. So a channel whose creates keep failing after short successes keeps
+    backing off.
+  - **Attempts:** there is no limit on attempts, as before. A reconnect's count also starts over
+    only after the connection has stayed up for 30 s.
+  - **Options:** new `reconnectMaxInterval` (default 60000) and `retryJitter` (default 0.25).
+  - **Unchanged from 4.2.0:**
+    - a reconnect never waits less than `reconnectInterval`;
+    - a channel create retry never waits more than `channelRetryMaxInterval`;
+    - a value given as a numeric string is read as a number.
+  - **Closest to the 4.2.0 timing:** set `retryJitter: 0`, `reconnectMaxInterval` equal to
+    `reconnectInterval` and `channelRetryMaxInterval: 30000`. That gives the reconnect exactly (a
+    fixed `reconnectInterval`), and the channel retry exactly for consecutive failures (1.5, 3, 6,
+    12, 24, 30 s). It cannot bring back the channel count starting over after a short success; no
+    option does. See [Reconnect waits](#reconnect-waits).
+- **A backup broker, for publishing only** (#107, #111). Mark a connection `backup: true`. The
+  values below are the defaults of `failover: { nacks, downMs, returnAfterMs }` on the backup
+  connection.
+  - **Normal running:** publishing uses only the other ("main") connections.
+  - **Failover:** publishing moves to the backup after 20 broker nacks in a row of new messages, or
+    30 s with no working main channel. It also moves when a main message reaches the refusal cap
+    while main has acked nothing since that message was first refused. Every trigger needs an alive
+    backup channel. Messages waiting in the cache move too, to the backup channel with the same
+    exchange.
+  - **Return:** publishing goes back to main by itself once main has been healthy for 60 s. If it
+    has to fail over again soon after, each return waits twice as long, up to 16 times. If the
+    backup goes down while main works, publishing returns at once.
+  - **Consumers never fail over:** a consuming channel on a backup connection is refused.
+  - **Without a backup,** publishing, the cache and the 5-refusal drop are as in 4.2.0. Messages
+    left on the backup after a return are for a broker shovel to move. See [Backup broker
+    (publishing only)](#backup-broker-publishing-only).
+- **An `'alert'` event** (#111). It only reports; nothing stops retrying because of it.
+  - `channel down` fires once a channel has been down for 30 s, with or without a backup.
+  - `publisher failover` and `publisher return` fire when there is a backup.
+  - See [Alerts](#alerts), which also describes the
+    `amqp_pool.channel.count{amqp_pool.state="down"}` alarm.
+
 ## Changes in 4.2.0
 
 - `stop()` takes a `closeTimeout` option (ms, default 5000): past it, a connection whose close
@@ -461,17 +510,16 @@ your listener hears the error after.
 ## Reconnect waits
 
 A connection that fails to connect, or closes, connects again after a wait that grows with each
-consecutive failure and carries jitter (`retryJitter`, default 0.25): about 1.5 to 2.5 s, then 3
-to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s from the sixth failure on
-(`reconnectMaxInterval`, default 60000 ms). The lowest possible wait n is `reconnectInterval`
-times 2^(n-1), or the cap times (1 - `retryJitter`) / (1 + `retryJitter`) when that is less
-(36000 ms with the defaults, from the sixth failure on): the jitter applies below the cap, so
-the highest wait is the cap. No wait is below `reconnectInterval`, so a `reconnectInterval` at
-or above `reconnectMaxInterval` waits exactly `reconnectInterval` each time, with no jitter
-and no growth, as in 4.2.0.
-There is no limit on the attempts, and the pool never closes a connection or exits by itself.
-The count starts over only after a connect that has stayed up 30 s. To keep the old fixed wait,
-set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
+consecutive failure and carries jitter (`retryJitter`, default 0.25): about 1.5 to 2.5 s, then 3 to
+5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s from the sixth failure on (`reconnectMaxInterval`,
+default 60000 ms). The lowest possible wait n is `reconnectInterval` times 2^(n-1), or the cap times
+(1 - `retryJitter`) / (1 + `retryJitter`) when that is less (36000 ms with the defaults, from the
+sixth failure on), but never below `reconnectInterval`: the jitter applies below the cap, so the
+highest wait is the cap. No wait is below `reconnectInterval`, so a `reconnectInterval` at or above
+`reconnectMaxInterval` waits exactly `reconnectInterval` each time, with no jitter and no growth, as
+in 4.2.0. There is no limit on the attempts, and the pool never closes a connection or exits by
+itself. The count starts over only after a connect that has stayed up 30 s. To keep the old fixed
+wait, set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
 
 ## Backup broker (publishing only)
 
@@ -611,8 +659,8 @@ stall.
     vhost: '/',                  // Virtual host
     heartbeat: 25,              // Heartbeat interval in seconds; 0 or unset takes the server's value
     timeout: 5000,              // Connection timeout
-    reconnectInterval: 1500,    // Lowest possible wait n is this times 2^(n-1), up to the cap
-    reconnectMaxInterval: 60000, // Ceiling for the reconnect wait
+    reconnectInterval: 1500,    // Lowest first wait, and the floor of every reconnect wait
+    reconnectMaxInterval: 60000, // Reconnect ceiling, unless reconnectInterval is higher
     retryJitter: 0.25,          // Each wait varies by up to this fraction either way (0 up to, not including, 1; 0 is exact doubling)
     channelRetryMaxInterval: 60000, // Ceiling for the channel create retry wait
     backup: false,              // true: a backup broker, publishing only (see Backup broker)
@@ -780,24 +828,23 @@ A channel that is down but not closed keeps the message cached until it is alive
   Handle the redelivered copy like any other message.
 - `'ready'` and `'recreated'` are emitted only when the create succeeds, and only then does the
   channel re-consume.
-- A failed create (for example a locked or missing queue, a missing exchange, a queue declare
-  the broker refuses) leaves `alive` false and closes the failed amqplib channel. After each
-  failed attempt the channel waits the current retry interval and tries again, while the
-  connection is up. The wait grows with each consecutive failure and carries jitter: with the
-  defaults it is about 1.5 to 2.5 s, then 3 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s
-  from the sixth failure on (`channelRetryMaxInterval`, default 60000 ms). The lowest possible
-  wait n is `reconnectInterval` times 2^(n-1), or the cap times (1 - `retryJitter`) /
-  (1 + `retryJitter`) when that is less (36000 ms with the defaults, from the sixth failure on),
-  and the highest is the cap. `channelRetryMaxInterval` is a ceiling: no wait is above it, even
-  when it is below `reconnectInterval` (`reconnectInterval: 5000` with
-  `channelRetryMaxInterval: 2000` waits 2000 ms, as in 4.2.0). Only a failed create waits: a
-  channel the broker closes after a successful create is created again on the next `alive` read
-  with no wait. The count starts over only after a create that has stayed up 30 s, so a channel
-  whose creates keep failing after short successes keeps backing off. There is no cap on the
-  number of attempts and only one retry is pending at a time; reading `alive` meanwhile does
-  not start another create. While the connection is down, reading `alive` starts no create: the
-  connection re-creates its channels when it reconnects.
-  `close()` cancels a pending retry.
+- A failed create (for example a locked or missing queue, a missing exchange, a queue declare the
+  broker refuses) leaves `alive` false and closes the failed amqplib channel. After each failed
+  attempt the channel waits the current retry interval and tries again, while the connection is up.
+  The wait grows with each consecutive failure and carries jitter: with the defaults it is about 1.5
+  to 2.5 s, then 3 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s from the sixth failure on
+  (`channelRetryMaxInterval`, default 60000 ms). The lowest possible wait n is `reconnectInterval`
+  times 2^(n-1), or the cap times (1 - `retryJitter`) / (1 + `retryJitter`) when that is less (36000
+  ms with the defaults, from the sixth failure on), but never below `reconnectInterval` or the cap,
+  whichever is lower, and the highest is the cap. `channelRetryMaxInterval` is a ceiling: no wait is
+  above it, even when it is below `reconnectInterval` (`reconnectInterval: 5000` with
+  `channelRetryMaxInterval: 2000` waits 2000 ms, as in 4.2.0). Only a failed create waits: a channel
+  the broker closes after a successful create is created again on the next `alive` read with no
+  wait. The count starts over only after a create that has stayed up 30 s, so a channel whose
+  creates keep failing after short successes keeps backing off. There is no cap on the number of
+  attempts and only one retry is pending at a time; reading `alive` meanwhile does not start another
+  create. While the connection is down, reading `alive` starts no create: the connection re-creates
+  its channels when it reconnects. `close()` cancels a pending retry.
 
 Before 3.0.0 `'ready'` fired on every re-create. Code that relied on that to call
 `consume()` again keeps working, because the channel now re-consumes on its own.
