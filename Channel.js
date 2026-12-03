@@ -54,7 +54,8 @@ class Channel extends EventEmitter {
   #backoff = new Backoff(() => ({
     interval: this.connection.reconnectInterval,
     max: this.connection.config?.channelRetryMaxInterval ?? 60000,
-    jitter: this.connection.config?.retryJitter
+    jitter: this.connection.config?.retryJitter,
+    capWins: true
   }));
   #temporaryQueue = false;
   #createFailure = null;   // the channel error a create in flight holds back for its own report

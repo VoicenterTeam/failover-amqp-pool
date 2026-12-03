@@ -464,7 +464,11 @@ A connection that fails to connect, or closes, connects again after a wait that 
 consecutive failure and carries jitter (`retryJitter`, default 0.25): about 1.5 to 2.5 s, then 3
 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s from the sixth failure on
 (`reconnectMaxInterval`, default 60000 ms). The lowest possible wait n is `reconnectInterval`
-times 2^(n-1), up to the cap, and no wait is below `reconnectInterval`.
+times 2^(n-1), or the cap times (1 - `retryJitter`) / (1 + `retryJitter`) when that is less
+(36000 ms with the defaults, from the sixth failure on): the jitter applies below the cap, so
+the highest wait is the cap. No wait is below `reconnectInterval`, so a `reconnectInterval` at
+or above `reconnectMaxInterval` waits exactly `reconnectInterval` each time, with no jitter
+and no growth, as in 4.2.0.
 There is no limit on the attempts, and the pool never closes a connection or exits by itself.
 The count starts over only after a connect that has stayed up 30 s. To keep the old fixed wait,
 set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
@@ -506,11 +510,15 @@ least one backup channel is alive (a standby that is down is never failed over t
   the pool has seen no main ack since the message's first refusal (or the publisher is already
   failed over), and a backup channel with the message's exchange is alive. The pool marks the
   main ack count on the message's own entry at its first refusal, as it carries the refusal
-  count, so this holds for any `messageId` (shared or missing) and for `sendToQueue()` too. It is not dropped: the
-  publisher fails over (alert reason `'refusals'`) and the message moves to that backup channel
-  with its refusal count reset. This keeps a slow publisher from losing messages before 20 nacks
-  pile up. A message that main alone keeps refusing while it acks the rest (one full queue), or
-  one with no backup channel for its exchange, is dropped at the cap as without a backup.
+  count, so this holds for any `messageId` (shared or missing) and for `sendToQueue()` too. It
+  is not dropped: the publisher fails over (alert reason `'refusals'`) and the message moves to
+  that backup channel with its refusal count reset. This keeps a slow publisher from losing
+  messages before 20 nacks pile up. A message that main alone keeps refusing while it acks the
+  rest (one full queue), or one with no backup channel for its exchange, is dropped at the cap
+  as without a backup.
+  The mark is a symbol key, `Channel.MARK`, on the entry. It appears only with a backup
+  configured, on a re-sent main entry in a Channel's own `'unconfirmed'` event and in
+  `waitConfirmed()`; the pool's `stop()` report strips it.
 
 With no backup channel alive a trigger waits, and fires when one comes up. The nack count keeps
 counting meanwhile; the next main nack after the backup is up fails over.
@@ -777,14 +785,18 @@ A channel that is down but not closed keeps the message cached until it is alive
   failed attempt the channel waits the current retry interval and tries again, while the
   connection is up. The wait grows with each consecutive failure and carries jitter: with the
   defaults it is about 1.5 to 2.5 s, then 3 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s
-  from the sixth failure on (`channelRetryMaxInterval`, default 60000 ms, is never exceeded).
-  The lowest possible wait n is `reconnectInterval` times 2^(n-1), up to the cap, and no wait
-  is below `reconnectInterval`. Only a failed create waits: a channel the broker closes after a
-  successful create is created again on the next `alive` read with no wait. The count starts
-  over only after a create that has stayed up 30 s, so a channel whose creates keep failing
-  after short successes keeps backing off. There is no cap on the number of attempts and only
-  one retry is pending at a time; reading `alive` meanwhile does not start another create. While the connection is down,
-  reading `alive` starts no create: the connection re-creates its channels when it reconnects.
+  from the sixth failure on (`channelRetryMaxInterval`, default 60000 ms). The lowest possible
+  wait n is `reconnectInterval` times 2^(n-1), or the cap times (1 - `retryJitter`) /
+  (1 + `retryJitter`) when that is less (36000 ms with the defaults, from the sixth failure on),
+  and the highest is the cap. `channelRetryMaxInterval` is a ceiling: no wait is above it, even
+  when it is below `reconnectInterval` (`reconnectInterval: 5000` with
+  `channelRetryMaxInterval: 2000` waits 2000 ms, as in 4.2.0). Only a failed create waits: a
+  channel the broker closes after a successful create is created again on the next `alive` read
+  with no wait. The count starts over only after a create that has stayed up 30 s, so a channel
+  whose creates keep failing after short successes keeps backing off. There is no cap on the
+  number of attempts and only one retry is pending at a time; reading `alive` meanwhile does
+  not start another create. While the connection is down, reading `alive` starts no create: the
+  connection re-creates its channels when it reconnects.
   `close()` cancels a pending retry.
 
 Before 3.0.0 `'ready'` fired on every re-create. Code that relied on that to call

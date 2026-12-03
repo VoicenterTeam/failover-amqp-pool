@@ -202,7 +202,10 @@ declare namespace AMQPPool {
         });
 
     /** What a Channel's 'unconfirmed' event carries: never 'timeout', which only
-     *  waitConfirmed() returns. */
+     *  waitConfirmed() returns. With a backup configured, a re-sent main entry also carries
+     *  a symbol-keyed refusal mark, `Channel.MARK`, on a Channel's own 'unconfirmed' event
+     *  and in waitConfirmed(): the pool's own, not part of this type. Without a backup it
+     *  never appears, and the pool's stop() report strips it. */
     type HandedBackEntry = UnconfirmedEntry & { reason: 'nack' | 'closed' };
 
     /** An entry in stop()'s report, with the id of the channel that held it. */
@@ -300,17 +303,22 @@ declare namespace AMQPPool {
         /** Shown in the broker's connection list, suffixed with the hostname */
         connection_name?: string,
         /** The lowest possible wait n before a reconnect, or before a retry of a failed channel
-         *  create, is this times 2^(n-1), up to the cap; no wait is below it (ms, default 1500) */
+         *  create, is this times 2^(n-1), up to the cap (see the cap's note, and retryJitter).
+         *  A reconnect is never shorter than this, whatever reconnectMaxInterval is; a channel
+         *  retry is never longer than channelRetryMaxInterval, whatever this is. A reconnect
+         *  with this at or above reconnectMaxInterval waits exactly this: no jitter, no growth
+         *  (ms, default 1500) */
         reconnectInterval?: number,
-        /** Ceiling for the reconnect wait (ms, default 60000) */
+        /** Ceiling for the reconnect wait, unless reconnectInterval is higher: then the wait
+         *  is reconnectInterval (ms, default 60000) */
         reconnectMaxInterval?: number,
         /** Each retry wait varies by up to this fraction either way, from 0 up to but
          *  not including 1 (default 0.25).
          *  0 gives exact doubling; with reconnectMaxInterval equal to reconnectInterval, a
          *  fixed wait. */
         retryJitter?: number,
-        /** Ceiling for the channel create retry wait, which grows per consecutive failure
-         *  (ms, default 60000) */
+        /** Ceiling for the channel create retry wait, which grows per consecutive failure.
+         *  No wait is above it, even when it is below reconnectInterval (ms, default 60000) */
         channelRetryMaxInterval?: number,
         /** A backup broker, for publishing only (default false). A publisher that keeps
          *  failing on the main brokers moves to the channels of the backup connections, and
