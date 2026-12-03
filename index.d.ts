@@ -303,7 +303,8 @@ declare namespace AMQPPool {
         /** Shown in the broker's connection list, suffixed with the hostname */
         connection_name?: string,
         /** The lowest possible wait n before a reconnect, or before a retry of a failed channel
-         *  create, is this times 2^(n-1), up to the cap (see the cap's note, and retryJitter).
+         *  create, is this times 2^(n-1), or near the cap the cap times
+         *  (1 - retryJitter) / (1 + retryJitter) when that is less (see the cap's note).
          *  A reconnect is never shorter than this, whatever reconnectMaxInterval is; a channel
          *  retry is never longer than channelRetryMaxInterval, whatever this is. A reconnect
          *  with this at or above reconnectMaxInterval waits exactly this: no jitter, no growth
