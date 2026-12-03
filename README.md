@@ -494,25 +494,43 @@ filter: `'rr'`, the default (the first channel), `'all'` and a filter function a
 list. In failover mode they see the alive channels of the backup connections only.
 `getAliveChannels()` still lists every alive channel.
 
-**Triggers.** Publishing moves to the backup when either holds:
+**Triggers.** Publishing moves to the backup when one of these holds, and only while at
+least one backup channel is alive (a standby that is down is never failed over to):
 
 - `nacks` broker nacks in a row (default 20) from main channels. An ack from a main channel
   resets the count.
 - No main channel has been alive for `downMs` (default 30000 ms). It is checked on a publish,
   on `start()`'s tick, and by an unref'd timer, so it works with no publishes.
+- A message refused on a main channel reaches the 5-refusal cap. With a backup channel alive it
+  is not dropped: the publisher fails over (alert reason `'refusals'`) and the message moves to
+  the backup with its refusal count reset. This keeps a slow publisher from losing messages
+  before 20 nacks pile up.
+
+With no backup channel alive a trigger waits, and fires when one comes up. The nack count keeps
+counting meanwhile; the next main nack after the backup is up fails over.
 
 `failover` is read from the first backup connection in the config that sets it.
 
 **The moving cache.** A message cached for a main channel (a nack handed it back, or the
 channel was down) goes, in failover mode, to the first alive backup channel with the same
 exchange name. With none, it stays cached for the main channel. After the return, a message
-cached for a backup channel moves to the main channel with the same exchange the same way. The
-re-send cap is unchanged: a message the broker refused more than 5 times is dropped.
+cached for a backup channel moves to the main channel with the same exchange the same way;
+with none, and its own backup channel alive, it is sent on that channel. The
+re-send cap still applies on the backup side, with no backup, and with no alive backup channel:
+a message the broker refused more than 5 times is dropped there, as without a backup.
+
+An `'all'` publish that every main channel nacks is cached once per channel, and each copy moves
+to the same backup channel, so that channel can get the message more than once. Delivery is
+at-least-once.
 
 **Return.** Once a main channel has been alive without a break for `returnAfterMs` (default
 60000 ms), publishing goes back to main by itself and the pool emits a `'publisher return'`
 alert. There is no setting to hold it on the backup. The pool never disconnects or gives up,
 and an alert never ends the retrying.
+
+In failover mode, if no backup channel is alive and main has one, publishing returns to main at
+once, with a `'publisher return'` alert that has `reason: 'backup down'`. That return is not a
+trial and does not lengthen the next wait.
 
 A nack failover leaves main's channel alive (a broker that rejects every publish keeps its
 channels open), so a return is a trial. If the next failover comes within `returnAfterMs` of a
