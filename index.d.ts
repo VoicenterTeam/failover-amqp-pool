@@ -91,6 +91,11 @@ declare class AMQPPool extends EventEmitter {
      *  held it; then every message cached unsent, reason 'unsent', channelId null. While the
      *  pool runs, handed-back messages are re-sent. */
     on(event: 'unconfirmed', listener: (entries: Array<AMQPPool.StopEntry>) => void): this;
+    /** Something an operator should hear about: a channel down for 30 s, the publisher moving
+     *  to a backup broker, and its return. It only reports; retrying goes on whatever a
+     *  listener does, and a listener that throws becomes a process warning. No payload holds
+     *  credentials. */
+    on(event: 'alert', listener: (alert: AMQPPool.Alert) => void): this;
     /** Other event names. Excludes the names above so a mistyped listener for one of them is
      *  a type error, not a fallback match. */
     on<E extends string | symbol>(
@@ -105,6 +110,7 @@ declare class AMQPPool extends EventEmitter {
     once(event: 'channelMessage', listener: (msg: ConsumeMessage) => void): this;
     once(event: 'error' | 'info', listener: (payload: any) => void): this;
     once(event: 'unconfirmed', listener: (entries: Array<AMQPPool.StopEntry>) => void): this;
+    once(event: 'alert', listener: (alert: AMQPPool.Alert) => void): this;
     once<E extends string | symbol>(
         event: E extends AMQPPool.PoolEvent ? never : E,
         listener: (...args: any[]) => void
@@ -155,7 +161,7 @@ declare namespace AMQPPool {
     /** Every event name the pool emits with a typed payload. */
     type PoolEvent =
         'ready' | 'recreated' | 'close' | 'connection' | 'channelMessage' | 'error' | 'info' |
-        'unconfirmed';
+        'unconfirmed' | 'alert';
 
     interface StopOptions {
         /** How long stop() waits for confirms, ms. Default 5000. */
@@ -305,8 +311,65 @@ declare namespace AMQPPool {
         retryJitter?: number,
         /** Ceiling for the channel create retry wait, which grows per consecutive failure
          *  (ms, default 60000) */
-        channelRetryMaxInterval?: number
+        channelRetryMaxInterval?: number,
+        /** A backup broker, for publishing only (default false). A publisher that keeps
+         *  failing on the main brokers moves to the channels of the backup connections, and
+         *  returns by itself. A channel with autoConsume on a backup connection makes the
+         *  constructor or addConnection() throw a TypeError, and consume() on one emits an
+         *  'error'. Without a backup connection, nothing changes. */
+        backup?: boolean,
+        /** Read from the first backup connection that sets it. */
+        failover?: FailoverConf
     }
+
+    interface FailoverConf {
+        /** Broker nacks in a row from main channels that move publishing to the backup; an
+         *  ack from a main channel resets the count (default 20) */
+        nacks?: number,
+        /** Move to the backup after no alive main channel for this long, ms (default 30000) */
+        downMs?: number,
+        /** Return to main once it has had an alive channel without a break for this long, ms
+         *  (default 60000). A failover within this long of a return doubles the next wait, up
+         *  to 16 times this. */
+        returnAfterMs?: number
+    }
+
+    /** A channel has been down for 30 s, once per outage. Fires with or without a backup. */
+    interface ChannelDownAlert {
+        type: 'channel down',
+        channelId: string,
+        queue: string | undefined,
+        exchange: string | undefined,
+        /** The connection's url without username and password */
+        url: string,
+        downMs: number
+    }
+
+    /** Publishing moved to the backup connections. */
+    interface PublisherFailoverAlert {
+        type: 'publisher failover',
+        reason: 'nacks' | 'down',
+        /** With reason 'nacks': the count that tripped it */
+        nacks?: number,
+        /** With reason 'down': how long no main channel was alive, ms */
+        downMs?: number,
+        /** The main connections' urls, without credentials */
+        from: string[],
+        /** The backup connections' urls, without credentials */
+        to: string[]
+    }
+
+    /** Publishing went back to main. */
+    interface PublisherReturnAlert {
+        type: 'publisher return',
+        /** How long publishing was on the backup, ms */
+        afterMs: number,
+        from: string[],
+        to: string[],
+        note: 'messages published while on the backup may remain there'
+    }
+
+    type Alert = ChannelDownAlert | PublisherFailoverAlert | PublisherReturnAlert;
 
     interface ChannelConf {
         /** Left out: a channel on the default exchange (sendToQueue, consume by queue name). */
@@ -345,7 +408,7 @@ declare namespace AMQPPool {
 
     type ChannelEvent =
         'ready' | 'recreated' | 'message' | 'channelMessage' | 'close' | 'error' | 'info' |
-        'unconfirmed';
+        'unconfirmed' | 'confirm';
 
     /** Not exported at runtime: reach one through `pool.getAllChannels()` or the 'ready' event. */
     interface Channel extends EventEmitter {
@@ -405,6 +468,9 @@ declare namespace AMQPPool {
          *  event and in publish order. A close the channel asked for itself hands back nothing
          *  while the connection is up. Fires on the next tick. */
         on(event: 'unconfirmed', listener: (entries: Array<HandedBackEntry>) => void): this;
+        /** The broker settled a published message: true for an ack, false for a nack. The pool
+         *  counts these for its failover. */
+        on(event: 'confirm', listener: (ok: boolean) => void): this;
         on<E extends string | symbol>(
             event: E extends ChannelEvent ? never : E,
             listener: (...args: any[]) => void
