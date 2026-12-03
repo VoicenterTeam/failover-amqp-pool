@@ -157,6 +157,7 @@ class AMQPPool extends EventEmitter {
   #mainAliveSince = null;    // since when one has, without a break
   #returnWait = null;        // how long main must stay alive before the next return, ms
   #returnedAt = null;
+  #afterBackupDown = false;  // the last return was 'backup down': it was no trial
   #channelDown = new Map();  // channel -> when it went down
   #channelAlerted = new Set();
   #backed = false;           // a connection with backup: true was ever added
@@ -509,12 +510,19 @@ class AMQPPool extends EventEmitter {
     this.#tell(notes);
   }
 
-  // True when a message refused too many times on this channel is kept instead of dropped: the
-  // channel is a main one, a backup channel is alive, and the publisher is (or now is) failed over
+  // True when a message refused too many times on this channel is kept instead of dropped. All
+  // of: the channel is a main one; main is failing broadly, which is the publisher already failed
+  // over, or main nacking in a row (no ack since this message's first refusal: more than
+  // MAX_RESENDS nacks in a row); and an alive backup channel with its exchange can take it. A
+  // message that one queue always refuses while main acks the rest is dropped, as without a
+  // backup. The publisher is (or now is) failed over.
   #rescue(channel, notes) {
-    if (!this.#hasBackup() || this.#isBackup(channel.connection) || !this.#backupAlive()) {
-      return false;
-    }
+    if (!this.#hasBackup() || this.#isBackup(channel.connection)) return false;
+    if (!this.#failedOver && this.#nacks <= MAX_RESENDS) return false;
+    const name = channel.exchange?.name;
+    const takes = name != null && this.connections.some(c => this.#isBackup(c) && c.alive &&
+      c.channels.some(other => other.isAlive && other.exchange?.name === name));
+    if (!takes) return false;
     if (!this.#failedOver) {
       const now = Date.now();
       this.#observeMain(now);
@@ -697,7 +705,12 @@ class AMQPPool extends EventEmitter {
   #failover(reason, now, options, alerts, extra) {
     const base = options.returnAfterMs;
     const quick = this.#returnedAt !== null && now - this.#returnedAt < base;
-    this.#returnWait = quick ? Math.min(this.#returnWait * 2, MAX_RETURN_FACTOR * base) : base;
+    // the failover after a 'backup down' return leaves the trial state as it was
+    if (this.#afterBackupDown && this.#returnWait !== null) {
+      this.#afterBackupDown = false;
+    } else {
+      this.#returnWait = quick ? Math.min(this.#returnWait * 2, MAX_RETURN_FACTOR * base) : base;
+    }
     this.#failedOver = true;
     this.#failoverAt = now;
     this.#nacks = 0;
@@ -714,6 +727,7 @@ class AMQPPool extends EventEmitter {
     }]);
     this.#failedOver = false;
     if (!reason) this.#returnedAt = now;
+    else this.#afterBackupDown = true;
     this.#nacks = 0;
   }
 
