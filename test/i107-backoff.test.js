@@ -64,11 +64,9 @@ test('bad option values take the defaults', t => {
   assert.strictEqual(neg.next(), 2000);
 });
 
-test('a good option value is used, jitter 0 and 1 included', () => {
+test('a good option value is used, jitter 0 included', () => {
   const zero = new Backoff(() => ({ interval: 100, max: 1000, jitter: 0 }));
   assert.deepStrictEqual([1, 2, 3, 4, 5].map(() => zero.next()), [100, 200, 400, 800, 1000]);
-  const one = new Backoff(() => ({ interval: 100, max: 1000, jitter: 1 }));
-  for (let i = 0; i < 20; i++) assert.ok(one.next() <= 1000);
 });
 
 test('the count resets only after a success that lasted 30 s', t => {

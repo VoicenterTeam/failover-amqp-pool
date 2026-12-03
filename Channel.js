@@ -263,6 +263,9 @@ class Channel extends EventEmitter {
     if (this.#closed) return;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    // the channel is down from here until the create succeeds: an earlier success's 30 s timer
+    // must not reset the count while it hangs
+    this.#backoff.stop();
     this.#createFailure = null;
     let created = false;
     this.#createChannel()
