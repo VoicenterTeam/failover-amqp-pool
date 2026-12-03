@@ -396,6 +396,8 @@ class Channel extends EventEmitter {
     return (err) => {
       if (!pending.delete(entry)) return;
       this.#settleWaiters();
+      // the pool counts the broker's nacks in a row (#107); its listener does not throw
+      this.emit('confirm', !err);
       if (err) this.#handBack([entry], 'nack');
     };
   }
@@ -573,6 +575,13 @@ class Channel extends EventEmitter {
     }
   }
   consume(queue = this.queue.name) {
+    // a backup connection publishes only: a consumer there would strand what is published on it
+    if (this.connection.config?.backup === true) {
+      return this.emit('error', {
+        message: 'consume refused on a backup connection', channelId: this._id,
+        queue: this.queue?.name
+      });
+    }
     if (this.alive) {
       if(!this.isConsumable){
         this.emit('info', {message: 'consume queue name is missing creating dynamic queue' })

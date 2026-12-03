@@ -1,5 +1,6 @@
 let process = require('process');
 const { watchPool } = require('./telemetry/metrics');
+const { option } = require('./backoff');
 
 
 // Filters built by #onlyChannel: their failed retries stay silent, as an 'all' publish is.
@@ -10,6 +11,11 @@ const retryFilters = new WeakSet();
 const MAX_RESENDS = 5;
 // The longest confirmTimeout stop() takes, ms: setTimeout's own limit
 const MAX_WAIT = 2147483647;
+// How long a channel is down before its 'channel down' alert, ms
+const CHANNEL_DOWN_MS = 30000;
+// The most a return to main is delayed, as a multiple of returnAfterMs (the trial return)
+const MAX_RETURN_FACTOR = 16;
+const RETURN_NOTE = 'messages published while on the backup may remain there';
 
 // A process warning for a value nobody else will hear, which must not throw itself.
 // emitWarning throws on a value that is neither a string nor an Error, and String() throws
@@ -143,6 +149,19 @@ class AMQPPool extends EventEmitter {
   // An 'all' copy split off for one channel -> that Channel, for stop()'s report
   #splitFor = new WeakMap();
 
+  // Backup (#107). A connection with `backup: true` takes publishes only in failover mode.
+  #failedOver = false;
+  #failoverAt = 0;
+  #nacks = 0;                // broker nacks in a row from main channels
+  #mainDownSince = null;     // since when no main channel has been alive
+  #mainAliveSince = null;    // since when one has, without a break
+  #returnWait = null;        // how long main must stay alive before the next return, ms
+  #returnedAt = null;
+  #channelDown = new Map();  // channel -> when it went down
+  #channelAlerted = new Set();
+  #wake = null;              // the unref'd timer that evaluates the deadlines without a publish
+  #wakeAt = null;
+
   // A stopped pool is final: it opens, creates and sends nothing. The code lets a caller match
   // the error without its text.
   #assertRunning() {
@@ -196,6 +215,7 @@ class AMQPPool extends EventEmitter {
   // not tried again in it, so its later entries keep their order, and the pass reports only its
   // first failure. The pass's events go out once the cache holds its result.
   #retry() {
+    this.#watch();
     const cache = this.msgCache;
     if (cache.length === 0 || this.getAllChannels().length === 0) return;
     const pass = { failed: new Set(), reported: false };
@@ -234,6 +254,8 @@ class AMQPPool extends EventEmitter {
     }
     this.#stopped = true;
     clearInterval(this.interval);
+    clearTimeout(this.#wake);
+    this.#wake = null;
     process.off('SIGINT', this.#onSigint);
     this.#unwatch();
     await this.#waitConfirmed(confirmTimeout);
@@ -277,6 +299,17 @@ class AMQPPool extends EventEmitter {
     this.#assertRunning();
     let channelIds = []
     let config = _parsConfig(rawConfig);
+    // before anything is created: a consumer on a backup connection is refused
+    for (const url in config) {
+      const existing = this.getConnectionIndexByUrl(url);
+      const connectionConfig = existing ? this.connections[existing].config : config[url].config;
+      if (connectionConfig?.backup !== true) continue;
+      for (const channel of config[url].channels) {
+        if (!channel?.autoConsume) continue;
+        throw new TypeError('autoConsume is refused on a backup connection, which publishes ' +
+          `only (queue: ${channel.queue?.name})`);
+      }
+    }
     for (let _url in config) {
       let connectionIndex =  this.getConnectionIndexByUrl(_url);
       if(!connectionIndex) {
@@ -314,7 +347,8 @@ class AMQPPool extends EventEmitter {
   // for a publish() call.
   #attempt(entry, pass, notes) {
     const { filter, props } = entry;
-    const channels = this.getAliveChannels();
+    this.#watch();
+    const channels = this.#candidates();
     if (typeof filter == 'function') {
       let targets;
       try {
@@ -498,12 +532,25 @@ class AMQPPool extends EventEmitter {
     const filter = alive => {
       if (alive.includes(channel)) return [channel];
       if (!this.getAllChannels().includes(channel)) return [];
-      if (!channel.isClosed) return null;
+      if (!channel.isClosed) {
+        const other = this.#counterpart(channel, alive);
+        return other ? [other] : null;
+      }
       this.#dropForClosed(channel, props);
       return [];
     };
     retryFilters.add(filter);
     return filter;
+  }
+
+  // A channel of the side that is not in use (a main channel in failover mode, a backup channel
+  // after the return) hands its cached message to the first channel of the side in use with the
+  // same exchange name; `alive` is that side's alive channels. None: the message stays cached.
+  #counterpart(channel, alive) {
+    const name = channel.exchange?.name;
+    if (name == null || !this.#hasBackup()) return null;
+    if (this.#isBackup(channel.connection) === this.#failedOver) return null;
+    return alive.find(other => other.exchange?.name === name);
   }
 
   #dropForClosed(channel, props) {
@@ -546,6 +593,170 @@ class AMQPPool extends EventEmitter {
       });
     }
     channels.forEach(channel => channel[op](msg));
+  }
+
+  #isBackup(connection) {
+    return connection?.config?.backup === true;
+  }
+
+  #hasBackup() {
+    return this.connections.some(connection => this.#isBackup(connection));
+  }
+
+  // From the first backup connection that sets `failover`, read as backoff.js reads its options
+  #failoverOptions() {
+    const given = this.connections.find(c => this.#isBackup(c) && c.config.failover)
+      ?.config.failover;
+    return {
+      nacks: option(given?.nacks, 20) || 20,
+      downMs: option(given?.downMs, 30000) || 30000,
+      returnAfterMs: option(given?.returnAfterMs, 60000) || 60000
+    };
+  }
+
+  #urls(backup) {
+    return this.connections.filter(c => this.#isBackup(c) === backup).map(c => c.safeUrl);
+  }
+
+  // The channels a publish may use: with a backup configured, those of the main connections, or
+  // in failover mode those of the backup connections. getAliveChannels() stays as it was.
+  #candidates() {
+    const alive = this.getAliveChannels();
+    if (!this.#hasBackup()) return alive;
+    return alive.filter(channel => this.#isBackup(channel.connection) === this.#failedOver);
+  }
+
+  // A confirm from a channel (Channel emits it): main nacks in a row trip the failover, a main
+  // ack resets the count.
+  #onConfirm(channel, ok) {
+    if (this.#stopped || this.#failedOver || !this.#hasBackup()) return;
+    if (this.#isBackup(channel.connection)) return;
+    if (ok) {
+      this.#nacks = 0;
+      return;
+    }
+    const options = this.#failoverOptions();
+    if (++this.#nacks < options.nacks) return;
+    const now = Date.now();
+    const alerts = [];
+    this.#observeMain(now);
+    this.#failover('nacks', now, options, alerts, { nacks: options.nacks });
+    this.#arm(now);
+    this.#tell(alerts);
+  }
+
+  // Records whether a main channel is alive now, and since when
+  #observeMain(now) {
+    const alive = this.connections.some(c =>
+      !this.#isBackup(c) && c.alive && c.channels.some(channel => channel.isAlive));
+    if (alive) {
+      this.#mainDownSince = null;
+      this.#mainAliveSince ??= now;
+    } else {
+      this.#mainAliveSince = null;
+      this.#mainDownSince ??= now;
+    }
+    return alive;
+  }
+
+  // Moves publishing to the backup. A failover soon after a return doubles the next return's
+  // wait (up to 16 x returnAfterMs): the return was a trial that main failed. After main was in
+  // use for returnAfterMs the wait is returnAfterMs again.
+  #failover(reason, now, options, alerts, extra) {
+    const base = options.returnAfterMs;
+    const quick = this.#returnedAt !== null && now - this.#returnedAt < base;
+    this.#returnWait = quick ? Math.min(this.#returnWait * 2, MAX_RETURN_FACTOR * base) : base;
+    this.#failedOver = true;
+    this.#failoverAt = now;
+    this.#nacks = 0;
+    alerts.push(['alert', {
+      type: 'publisher failover', reason, ...extra, from: this.#urls(false), to: this.#urls(true)
+    }]);
+  }
+
+  #return(now, alerts) {
+    alerts.push(['alert', {
+      type: 'publisher return', afterMs: now - this.#failoverAt, from: this.#urls(true),
+      to: this.#urls(false), note: RETURN_NOTE
+    }]);
+    this.#failedOver = false;
+    this.#returnedAt = now;
+    this.#nacks = 0;
+  }
+
+  // The deadlines: a channel down for 30 s, with a backup no main channel for downMs, and in
+  // failover main alive for the return wait. Evaluated on a publish, on start()'s tick, on the
+  // connection and channel events, and by the timer #arm sets. The alerts go out through
+  // #tell, so a listener that throws changes nothing.
+  #watch() {
+    if (this.#stopped) return;
+    const now = Date.now();
+    const alerts = [];
+    const down = new Map();
+    for (const connection of this.connections) {
+      for (const channel of connection.channels) {
+        if (channel.isAlive || channel.isClosed) continue;
+        const since = this.#channelDown.get(channel) ?? now;
+        down.set(channel, since);
+        if (now - since < CHANNEL_DOWN_MS || this.#channelAlerted.has(channel)) continue;
+        this.#channelAlerted.add(channel);
+        alerts.push(['alert', {
+          type: 'channel down', channelId: channel._id, queue: channel.queue?.name,
+          exchange: channel.exchange?.name, url: connection.safeUrl, downMs: now - since
+        }]);
+      }
+    }
+    this.#channelDown = down;
+    for (const channel of this.#channelAlerted) {
+      if (!down.has(channel)) this.#channelAlerted.delete(channel);
+    }
+    if (this.#hasBackup()) {
+      const alive = this.#observeMain(now);
+      const options = this.#failoverOptions();
+      if (!this.#failedOver) {
+        const downFor = now - this.#mainDownSince;
+        if (!alive && downFor >= options.downMs) {
+          this.#failover('down', now, options, alerts, { downMs: downFor });
+        }
+      } else if (alive && now - this.#returnFrom() >= this.#returnWait) {
+        this.#return(now, alerts);
+      }
+    }
+    this.#arm(now);
+    this.#tell(alerts);
+  }
+
+  // The return waits from the later of main coming up and the failover: a nack failover leaves
+  // main's channel alive, and it must not return at once
+  #returnFrom() {
+    return Math.max(this.#mainAliveSince, this.#failoverAt);
+  }
+
+  #arm(now) {
+    let at = Infinity;
+    for (const [channel, since] of this.#channelDown) {
+      if (!this.#channelAlerted.has(channel)) at = Math.min(at, since + CHANNEL_DOWN_MS);
+    }
+    if (this.#hasBackup()) {
+      if (!this.#failedOver) {
+        if (this.#mainDownSince !== null) {
+          at = Math.min(at, this.#mainDownSince + this.#failoverOptions().downMs);
+        }
+      } else if (this.#mainAliveSince !== null) {
+        at = Math.min(at, this.#returnFrom() + this.#returnWait);
+      }
+    }
+    if (at === this.#wakeAt && this.#wake) return;
+    clearTimeout(this.#wake);
+    this.#wake = null;
+    this.#wakeAt = at;
+    if (at === Infinity || this.#stopped) return;
+    this.#wake = setTimeout(() => {
+      this.#wake = null;
+      this.#wakeAt = null;
+      this.#watch();
+    }, Math.min(MAX_WAIT, Math.max(1, at - now)));
+    this.#wake.unref?.();
   }
 
   getAliveChannels() {
@@ -631,9 +842,14 @@ class AMQPPool extends EventEmitter {
       ['info'],
       ['connection', () => connection.safeUrl]
     ]);
+    for (const event of ['close', 'connection', 'error']) {
+      this.#wire(connection, event, () => this.#watch());
+    }
     connection.start();
 
-    return this.connections.push(connection) - 1;
+    const index = this.connections.push(connection) - 1;
+    this.#watch();
+    return index;
   }
 
   createChannel(connectionIndex, Channelconfig) {
@@ -644,9 +860,14 @@ class AMQPPool extends EventEmitter {
       ['ready'], ['recreated'], ['close'], ['error'], ['channelMessage'], ['info']
     ]);
     this.#wire(channel, 'unconfirmed', entries => this.#unconfirmed(channel, entries));
+    this.#wire(channel, 'confirm', ok => this.#onConfirm(channel, ok));
+    for (const event of ['ready', 'recreated', 'close', 'error']) {
+      this.#wire(channel, event, () => this.#watch());
+    }
     connection.addChannel(channel);
     if(connection.alive)
     channel.create();
+    this.#watch();
     return channel._id
   }
 }
