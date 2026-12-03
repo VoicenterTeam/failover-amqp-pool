@@ -35,6 +35,14 @@ function warn(value) {
   }
 }
 
+// The pool's private hook on a Channel: a function it sets under this key, called with true for
+// an ack and false for a nack, and with the entry that was published. Not an event, so an app
+// cannot listen to it.
+const CONFIRM_HOOK = Symbol('confirmHook');
+// The key of the pool's refusal mark on an entry. A symbol, so it is not among an entry's keys
+// for an app, and `{ ...entry }` still carries it on.
+const MARK = Symbol('refusalMark');
+
 class Channel extends EventEmitter {
   #isAlive= false;
   #isConnecting = false;
@@ -59,6 +67,7 @@ class Channel extends EventEmitter {
   #confirmWaiters = new Set();   // waitConfirmed() calls, each settled once nothing is held
   #attempts = 0;   // the re-send count resend() gives the send in progress
   #refusals = 0;   // the refusal count resend() carries on to the send in progress
+  #mark;           // the pool's refusal mark resend() carries on, as refusals: left out if unset
   constructor(connection, channelConfig) {
     super();
     this.hash = hash(channelConfig)
@@ -397,6 +406,13 @@ class Channel extends EventEmitter {
       if (!pending.delete(entry)) return;
       this.#settleWaiters();
       if (err) this.#handBack([entry], 'nack');
+      // the pool counts the broker's nacks in a row (#107). Its hook runs after the hand-back,
+      // and a throw is a process warning: it never reaches amqplib's callback
+      try {
+        this[CONFIRM_HOOK]?.(!err, entry);
+      } catch (hookError) {
+        warn(hookError);
+      }
     };
   }
   // Sends the message to amqplib with its confirm callback; tracked only once amqplib took it
@@ -405,6 +421,9 @@ class Channel extends EventEmitter {
     const result = send(pending ? this.#confirmed(pending, entry) : undefined);
     pending?.add(entry);
     return result;
+  }
+  #markField(){
+    return this.#mark === undefined ? {} : { [MARK]: this.#mark };
   }
   // Sends a handed-back entry again, as publish() or sendToQueue() sent it the first time, and
   // throws as they do. Its next hand-back carries attempts + 1, so the pool can cap re-publishes
@@ -417,12 +436,14 @@ class Channel extends EventEmitter {
     }
     this.#attempts = (Number.isInteger(entry.attempts) ? entry.attempts : 0) + 1;
     this.#refusals = Number.isInteger(entry.refusals) ? entry.refusals : 0;
+    this.#mark = entry[MARK];
     try {
       if (method === 'publish') return this.publish(entry.msg, entry.topic, entry.props);
       return this.sendToQueue(entry.queue, entry.msg, entry.props);
     } finally {
       this.#attempts = 0;
       this.#refusals = 0;
+      this.#mark = undefined;
     }
   }
   // Runs what follows a send. A listener's throw is reported as 'error', or with no 'error'
@@ -544,7 +565,7 @@ class Channel extends EventEmitter {
         const named = this.#exchangeName(options);
         const entry = {
           method: 'publish', msg, topic, props: { ...options }, attempts: this.#attempts,
-          refusals: this.#refusals
+          refusals: this.#refusals, ...this.#markField()
         };
         try {
           this.#sendTracked(entry, confirmed =>
@@ -573,6 +594,13 @@ class Channel extends EventEmitter {
     }
   }
   consume(queue = this.queue.name) {
+    // a backup connection publishes only: a consumer there would strand what is published on it
+    if (this.connection.config?.backup === true) {
+      return this.emit('error', {
+        message: 'consume refused on a backup connection', channelId: this._id,
+        queue: this.queue?.name
+      });
+    }
     if (this.alive) {
       if(!this.isConsumable){
         this.emit('info', {message: 'consume queue name is missing creating dynamic queue' })
@@ -723,7 +751,7 @@ class Channel extends EventEmitter {
     }
     const entry = {
       method: 'sendToQueue', queue, msg, props: options && { ...options },
-      attempts: this.#attempts, refusals: this.#refusals
+      attempts: this.#attempts, refusals: this.#refusals, ...this.#markField()
     };
     const content = Buffer.from(msg)
     // the default exchange has no name; telemetry names it amq.default
@@ -740,4 +768,6 @@ class Channel extends EventEmitter {
     countSent(this.connection.url, undefined);
   }
 }
+Channel.CONFIRM_HOOK = CONFIRM_HOOK;
+Channel.MARK = MARK;
 module.exports = Channel;
