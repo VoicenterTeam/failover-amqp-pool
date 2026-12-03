@@ -1,6 +1,7 @@
 const amqplib = require('amqplib');
 const EventEmitter = require('events').EventEmitter;
 const os = require('os');
+const { Backoff } = require('./backoff');
 const { countConnectionError, countReconnect } = require('./telemetry/metrics');
 
 // emitWarning throws on a value that is neither a string nor an Error, and String() can throw.
@@ -25,6 +26,11 @@ class Connection extends EventEmitter {
   #isAlive = false;
   #retryTimer = null;
   #disconnected = false;
+  #backoff = new Backoff(() => ({
+    interval: this.reconnectInterval,
+    max: this.config?.reconnectMaxInterval,
+    jitter: this.config?.retryJitter
+  }));
   constructor(url, config) {
     super();
     this.url = url;
@@ -60,7 +66,7 @@ class Connection extends EventEmitter {
       if (!this.reconnectOnClose) return;
       countReconnect(this.url);
       this.start();
-    }, this.reconnectInterval);
+    }, this.#backoff.next());
   }
 
   // A connect that resolved after disconnect(): nothing is waiting for it
@@ -97,6 +103,7 @@ class Connection extends EventEmitter {
           this.amqpConnection = connection;
           this.amqpConnection.on('close', (e) => {
             this.alive = false;
+            this.#backoff.stop();
             this.#scheduleRetry();
 
             this.emit('close', { msg: "connection closed", url: this.safeUrl});
@@ -113,6 +120,7 @@ class Connection extends EventEmitter {
             this.#report('error', { error: error , url: this.safeUrl})
           });
           this.alive = true;
+          this.#backoff.succeeded();
           this.#report('info', {message: 'Connection created', url: this.safeUrl});
           this.connection()
           // once per connect, reconnects included; the URL without username or password
@@ -155,6 +163,7 @@ class Connection extends EventEmitter {
     this.reconnectOnClose = false;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    this.#backoff.stop();
     if (!this.amqpConnection) return Promise.resolve(true);
     const closing = Promise.resolve(this.amqpConnection.close()).then(() => true, () => false);
     this.amqpConnection = undefined;

@@ -2,6 +2,7 @@ const EventEmitter = require('events').EventEmitter,
       uuid = require('uuid').v4,
       hash = require('object-hash'),
       os = require('os'),
+      { Backoff } = require('./backoff'),
       { countSent, countConsumed, countSettled, thrownType } = require('./telemetry/metrics'),
       { publishing, processing } = require('./telemetry/spans')
 
@@ -42,7 +43,11 @@ class Channel extends EventEmitter {
   #readyEmitted = false;
   #consumingOn = null;
   #retryTimer = null;
-  #retryDelay = 0;
+  #backoff = new Backoff(() => ({
+    interval: this.connection.reconnectInterval,
+    max: this.connection.config?.channelRetryMaxInterval ?? 60000,
+    jitter: this.connection.config?.retryJitter
+  }));
   #temporaryQueue = false;
   #createFailure = null;   // the channel error a create in flight holds back for its own report
   #connectionFailure = null;   // the broker's connection close that failed a create in flight
@@ -101,6 +106,7 @@ class Channel extends EventEmitter {
   }
   set alive(isAlive){
     this.#isAlive = isAlive;
+    if (!isAlive) this.#backoff.stop();
   }
   // true once close() was called: final, no re-create follows
   get isClosed(){
@@ -172,6 +178,7 @@ class Channel extends EventEmitter {
     this.#closed = true;
     clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    this.#backoff.stop();
     const wasAlive = this.#isAlive;
     this.#isAlive = false;
     if(wasAlive) this.emit('info', {message: `Channel closed`, id: this._id})
@@ -328,13 +335,10 @@ class Channel extends EventEmitter {
             if (this.amqpChannel) this.#closedByChannel.add(this.amqpChannel);
             try { this.amqpChannel?.close()?.catch?.(() => {}); } catch (e) {}   // already closed
             // retry while the connection is up; a dead connection re-creates its channels on
-            // reconnect. The wait doubles per consecutive failure, from reconnectInterval up to
+            // reconnect. The wait doubles per consecutive failure, with jitter, up to
             // channelRetryMaxInterval.
             if (this.connection.alive) {
-              const max = this.connection.config?.channelRetryMaxInterval || 30000;
-              const first = this.connection.reconnectInterval || 1500;
-              const delay = Math.min(this.#retryDelay || first, max);
-              this.#retryDelay = Math.min(delay * 2, max);
+              const delay = this.#backoff.next();
               this.#retryTimer = setTimeout(() => {
                 this.#retryTimer = null;
                 if (this.connection.alive) this.create();
@@ -343,9 +347,9 @@ class Channel extends EventEmitter {
             }
             return;
           }
-          this.#retryDelay = 0;
           if (held) this.emit('error', held);
           this.alive = true;
+          this.#backoff.succeeded();
           this.emit('info', {message: 'channel created', id: this._id})
           // 'ready' fires once per Channel; a re-create emits 'recreated' so 'ready' listeners
           // that attach 'message' handlers do not stack up

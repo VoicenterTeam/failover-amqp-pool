@@ -79,7 +79,7 @@ function fakeAmqpConnection() {
 // One Channel on a stand-in connection that is up.
 function channelRig(config = CONFIG) {
   const amqp = fakeAmqpConnection();
-  const connection = { alive: true, url: 'amqp://rabbit.example:5672', config: {},
+  const connection = { alive: true, url: 'amqp://rabbit.example:5672', config: { retryJitter: 0 },
     reconnectInterval: INTERVAL, amqpConnection: amqp };
   const channel = new Channel(connection, config);
   const events = [];
@@ -110,7 +110,8 @@ function poolRig(t, { mockTimers = true, refuse = false, channels } = {}) {
     return Promise.resolve(c);
   });
   const pool = new AMQPPool([{ connection: { host: 'rabbit.example', port: 5672,
-    reconnectInterval: INTERVAL }, ...(channels ? { channels } : { channel: CONFIG }) }]);
+    reconnectInterval: INTERVAL, reconnectMaxInterval: INTERVAL, retryJitter: 0 },
+    ...(channels ? { channels } : { channel: CONFIG }) }]);
   const events = [];
   pool.on('error', () => {});
   for (const name of ['ready', 'recreated']) pool.on(name, () => events.push(name));

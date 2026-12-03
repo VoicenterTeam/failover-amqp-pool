@@ -65,7 +65,9 @@ function mockPendingConnect(t) {
 
 function standalone(t, { onError = true } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const connection = new Connection('amqp://broker.example:5672', { reconnectInterval: INTERVAL });
+  const connection = new Connection('amqp://broker.example:5672', {
+    reconnectInterval: INTERVAL, reconnectMaxInterval: INTERVAL, retryJitter: 0
+  });
   if (onError) connection.on('error', () => {});
   connection.on('close', () => {});
   t.after(() => connection.disconnect());
@@ -81,7 +83,8 @@ async function tick(t, ms) {
 function makePool(t, hosts) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pool = new AMQPPool(hosts.map(host => ({
-    connection: { host, port: 5672, reconnectInterval: INTERVAL },
+    connection: { host, port: 5672, reconnectInterval: INTERVAL,
+      reconnectMaxInterval: INTERVAL, retryJitter: 0 },
     channel: { queue: { name: `lifecycle-${host}` } }
   })));
   pool.on('error', () => {});
