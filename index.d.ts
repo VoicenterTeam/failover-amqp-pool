@@ -348,8 +348,10 @@ declare namespace AMQPPool {
     /** Publishing moved to the backup connections. */
     interface PublisherFailoverAlert {
         type: 'publisher failover',
-        reason: 'nacks' | 'down',
-        /** With reason 'nacks': the count that tripped it */
+        reason: 'nacks' | 'down' | 'refusals',
+        /** With reason 'refusals': a main message reached the 5-refusal cap while a backup
+         *  channel was alive; it moved to the backup instead of being dropped.
+         *  With reason 'nacks': the count that tripped it */
         nacks?: number,
         /** With reason 'down': how long no main channel was alive, ms */
         downMs?: number,
@@ -362,6 +364,9 @@ declare namespace AMQPPool {
     /** Publishing went back to main. */
     interface PublisherReturnAlert {
         type: 'publisher return',
+        /** 'backup down': no backup channel was alive and main had one, so publishing went
+         *  back at once. Left out for a return after returnAfterMs. */
+        reason?: 'backup down',
         /** How long publishing was on the backup, ms */
         afterMs: number,
         from: string[],
@@ -408,7 +413,7 @@ declare namespace AMQPPool {
 
     type ChannelEvent =
         'ready' | 'recreated' | 'message' | 'channelMessage' | 'close' | 'error' | 'info' |
-        'unconfirmed' | 'confirm';
+        'unconfirmed';
 
     /** Not exported at runtime: reach one through `pool.getAllChannels()` or the 'ready' event. */
     interface Channel extends EventEmitter {
@@ -468,9 +473,6 @@ declare namespace AMQPPool {
          *  event and in publish order. A close the channel asked for itself hands back nothing
          *  while the connection is up. Fires on the next tick. */
         on(event: 'unconfirmed', listener: (entries: Array<HandedBackEntry>) => void): this;
-        /** The broker settled a published message: true for an ack, false for a nack. The pool
-         *  counts these for its failover. */
-        on(event: 'confirm', listener: (ok: boolean) => void): this;
         on<E extends string | symbol>(
             event: E extends ChannelEvent ? never : E,
             listener: (...args: any[]) => void

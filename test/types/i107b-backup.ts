@@ -26,14 +26,15 @@ pool.on('alert', (alert) => {
             return void [text, ms, q, e];
         }
         case 'publisher failover': {
-            const reason: 'nacks' | 'down' = alert.reason;
+            const reason: 'nacks' | 'down' | 'refusals' = alert.reason;
             const from: string[] = alert.from;
             const nacks: number | undefined = alert.nacks;
             return void [reason, from, nacks, alert.to, alert.downMs];
         }
         case 'publisher return': {
             const ms: number = alert.afterMs;
-            return void [ms, alert.from, alert.to, alert.note];
+            const why: 'backup down' | undefined = alert.reason;
+            return void [ms, why, alert.from, alert.to, alert.note];
         }
     }
 });
