@@ -39,6 +39,9 @@ function warn(value) {
 // an ack and false for a nack, and with the entry that was published. Not an event, so an app
 // cannot listen to it.
 const CONFIRM_HOOK = Symbol('confirmHook');
+// The key of the pool's refusal mark on an entry. A symbol, so it is not among an entry's keys
+// for an app, and `{ ...entry }` still carries it on.
+const MARK = Symbol('refusalMark');
 
 class Channel extends EventEmitter {
   #isAlive= false;
@@ -420,7 +423,7 @@ class Channel extends EventEmitter {
     return result;
   }
   #markField(){
-    return this.#mark === undefined ? {} : { mark: this.#mark };
+    return this.#mark === undefined ? {} : { [MARK]: this.#mark };
   }
   // Sends a handed-back entry again, as publish() or sendToQueue() sent it the first time, and
   // throws as they do. Its next hand-back carries attempts + 1, so the pool can cap re-publishes
@@ -433,7 +436,7 @@ class Channel extends EventEmitter {
     }
     this.#attempts = (Number.isInteger(entry.attempts) ? entry.attempts : 0) + 1;
     this.#refusals = Number.isInteger(entry.refusals) ? entry.refusals : 0;
-    this.#mark = entry.mark;
+    this.#mark = entry[MARK];
     try {
       if (method === 'publish') return this.publish(entry.msg, entry.topic, entry.props);
       return this.sendToQueue(entry.queue, entry.msg, entry.props);
@@ -766,4 +769,5 @@ class Channel extends EventEmitter {
   }
 }
 Channel.CONFIRM_HOOK = CONFIRM_HOOK;
+Channel.MARK = MARK;
 module.exports = Channel;

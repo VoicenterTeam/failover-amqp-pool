@@ -469,6 +469,11 @@ class AMQPPool extends EventEmitter {
     });
     report.push(...unsent);
     if (report.length === 0) return;
+    // the refusal mark is the pool's own: an app's report never carries it
+    for (let at = 0; at < report.length; at++) {
+      const { [Channel.MARK]: mark, ...visible } = report[at];
+      report[at] = visible;
+    }
     this.#tell([['unconfirmed', report], ['info', {
       message: 'unconfirmed messages at stop', count: report.length, unsent: unsent.length
     }]], true);
@@ -489,8 +494,8 @@ class AMQPPool extends EventEmitter {
     for (let entry of entries) {
       // the main ack count at the message's first refusal, on the entry like its refusals: the
       // rescue needs it unchanged
-      if (watched && entry.refusals > 0 && entry.mark === undefined) {
-        entry = { ...entry, mark: this.#acks };
+      if (watched && entry.refusals > 0 && entry[Channel.MARK] === undefined) {
+        entry = { ...entry, [Channel.MARK]: this.#acks };
       }
       let drop = channel.isClosed ? 'channel is closed'
         : entry.refusals > MAX_RESENDS ? 'refused too many times' : null;
@@ -498,7 +503,7 @@ class AMQPPool extends EventEmitter {
       // and the message moves with its count reset (#107)
       if (drop === 'refused too many times' && this.#rescue(channel, entry, notes)) {
         drop = null;
-        const { mark, ...rest } = entry;
+        const { [Channel.MARK]: mark, ...rest } = entry;
         entry = { ...rest, refusals: 0 };
       }
       if (!drop) {
@@ -526,7 +531,7 @@ class AMQPPool extends EventEmitter {
   // (or now is) failed over.
   #rescue(channel, entry, notes) {
     if (!this.#hasBackup() || this.#isBackup(channel.connection)) return false;
-    if (!this.#failedOver && entry.mark !== this.#acks) return false;
+    if (!this.#failedOver && entry[Channel.MARK] !== this.#acks) return false;
     const name = channel.exchange?.name;
     const takes = name != null && this.connections.some(c => this.#isBackup(c) && c.alive &&
       c.channels.some(other => other.isAlive && other.exchange?.name === name));

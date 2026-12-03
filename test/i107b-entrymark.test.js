@@ -114,3 +114,30 @@ test('already failed over: a main message at the cap moves to the backup althoug
     await r.advance(2000, 1000);
     assert.ok(r.sent('bk').includes('late'), 'late moved to the backup');
   });
+
+test("the stop() 'unconfirmed' report carries no refusal mark", async t => {
+  const r = rig(t, [entry('m1'), entry('bk', { backup: true })]);
+  await turns(10);
+  const reported = [];
+  r.pool.on('unconfirmed', entries => reported.push(...entries));
+  const main = r.hosts.m1.channels[0];
+  r.pool.start(1000);
+  r.pool.publish('resent');
+  main.settle(1, false);
+  await turns(4);
+  await r.advance(1000, 1000);          // re-sent: in flight on the channel, carrying its mark
+  r.pool.publish('cached');
+  main.settle(2, false);                // 'resent' is refused again, 'cached' once
+  await turns(4);                       // both are cached again, with marks
+  r.pool.publish('in-flight');
+  r.pool.publish('refused-once');
+  main.settle(1, false);
+  await turns(4);
+  t.mock.timers.reset();
+  await r.pool.stop({ confirmTimeout: 0, closeTimeout: 0 });
+  assert.ok(reported.length >= 3, `entries reported: ${reported.length}`);
+  for (const e of reported) {
+    assert.ok(!('mark' in e), `no mark key: ${JSON.stringify(e)}`);
+    assert.deepStrictEqual(Object.getOwnPropertySymbols(e), [], 'no symbol key either');
+  }
+});
