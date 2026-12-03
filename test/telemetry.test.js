@@ -123,7 +123,9 @@ async function reconnectScenario(t) {
   t.mock.method(amqplib, 'connect', () => open
     ? Promise.resolve(open)
     : Promise.reject(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })));
-  const connection = new Connection('amqp://user:secret@broker.example:5672', { reconnectInterval: 10 });
+  const connection = new Connection('amqp://user:secret@broker.example:5672', {
+    reconnectInterval: 10, reconnectMaxInterval: 10, retryJitter: 0
+  });
   connection.on('error', () => {});
   connection.on('close', () => {});
   const step = async () => { t.mock.timers.tick(10); await new Promise(setImmediate); };

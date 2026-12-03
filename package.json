@@ -9,6 +9,7 @@
     "index.d.ts",
     "Channel.js",
     "Connection.js",
+    "backoff.js",
     "WinstonAMQPPoolTransport.js",
     "telemetry/"
   ],

@@ -207,6 +207,7 @@ test('a failed create leaves alive false and retries after reconnectInterval, on
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { channel, amqpChannels, connection, errors } = setup();
   connection.reconnectInterval = 100;
+  connection.config = { retryJitter: 0 };   // an exact first wait (#107)
   connection.failNext = true;
   const failed = new Promise(r => channel.on('error', e => { if (e?.message === 'cant establish a channel') setImmediate(r); }));
   channel.create();
@@ -311,11 +312,11 @@ test('reading alive while the connection is down starts no create', () => {
   assert.strictEqual(amqpChannels.length, 0);
 });
 
-test('create retries back off exponentially up to channelRetryMaxInterval and reset after success', async t => {
+test('create retries back off up to channelRetryMaxInterval and reset after 30 s up', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { channel, amqpChannels, connection } = setup();
   connection.reconnectInterval = 100;
-  connection.config = { channelRetryMaxInterval: 500 };
+  connection.config = { channelRetryMaxInterval: 500, retryJitter: 0 };
   const settle = () => created(channel);
   // the create fails while failNext is set; returns the delay until the next attempt
   const nextAttempt = async () => {
@@ -339,6 +340,7 @@ test('create retries back off exponentially up to channelRetryMaxInterval and re
   assert.ok(amqpChannels.slice(0, -1).every(c => c.closed), 'each failed amqplib channel is closed');
   done = settle(); delays.push(await nextAttempt()); await done;   // the capped retry succeeds
   assert.strictEqual(channel.alive, true);
+  t.mock.timers.tick(30000);   // up for 30 s: the count starts over (#107)
   connection.failNext = true;   // a later failure starts again from reconnectInterval
   done = settle(); amqpChannels.at(-1).close(); channel.alive; await done;
   done = settle(); assert.strictEqual(await nextAttempt(), 100); await done;
