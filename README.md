@@ -501,10 +501,13 @@ least one backup channel is alive (a standby that is down is never failed over t
   resets the count.
 - No main channel has been alive for `downMs` (default 30000 ms). It is checked on a publish,
   on `start()`'s tick, and by an unref'd timer, so it works with no publishes.
-- A message refused on a main channel reaches the 5-refusal cap. With a backup channel alive it
-  is not dropped: the publisher fails over (alert reason `'refusals'`) and the message moves to
-  the backup with its refusal count reset. This keeps a slow publisher from losing messages
-  before 20 nacks pile up.
+- A message refused on a main channel reaches the 5-refusal cap while main is failing broadly:
+  more than 5 main nacks in a row, with no main ack since (or the publisher is already failed
+  over), and a backup channel with the message's exchange is alive. It is not dropped: the
+  publisher fails over (alert reason `'refusals'`) and the message moves to that backup channel
+  with its refusal count reset. This keeps a slow publisher from losing messages before 20 nacks
+  pile up. A message that main alone keeps refusing while it acks the rest (one full queue), or
+  one with no backup channel for its exchange, is dropped at the cap as without a backup.
 
 With no backup channel alive a trigger waits, and fires when one comes up. The nack count keeps
 counting meanwhile; the next main nack after the backup is up fails over.
@@ -530,7 +533,7 @@ and an alert never ends the retrying.
 
 In failover mode, if no backup channel is alive and main has one, publishing returns to main at
 once, with a `'publisher return'` alert that has `reason: 'backup down'`. That return is not a
-trial and does not lengthen the next wait.
+trial: the next failover neither lengthens nor resets the wait.
 
 A nack failover leaves main's channel alive (a broker that rejects every publish keeps its
 channels open), so a return is a trial. If the next failover comes within `returnAfterMs` of a
