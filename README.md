@@ -463,7 +463,8 @@ your listener hears the error after.
 A connection that fails to connect, or closes, connects again after a wait that grows with each
 consecutive failure and carries jitter (`retryJitter`, default 0.25): about 1.5 to 2.5 s, then 3
 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s from the sixth failure on
-(`reconnectMaxInterval`, default 60000 ms). The first wait is never below `reconnectInterval`.
+(`reconnectMaxInterval`, default 60000 ms). The lowest possible wait n is `reconnectInterval`
+times 2^(n-1), up to the cap, and no wait is below `reconnectInterval`.
 There is no limit on the attempts, and the pool never closes a connection or exits by itself.
 The count starts over only after a connect that has stayed up 30 s. To keep the old fixed wait,
 set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
@@ -481,9 +482,9 @@ set `retryJitter: 0` and `reconnectMaxInterval` equal to `reconnectInterval`.
     vhost: '/',                  // Virtual host
     heartbeat: 25,              // Heartbeat interval in seconds; 0 or unset takes the server's value
     timeout: 5000,              // Connection timeout
-    reconnectInterval: 1500,    // Lowest first wait before a reconnect or a channel create retry; later waits at least double
+    reconnectInterval: 1500,    // Lowest possible wait n is this times 2^(n-1), up to the cap
     reconnectMaxInterval: 60000, // Ceiling for the reconnect wait
-    retryJitter: 0.25,          // Each wait varies by up to this fraction either way (0 to 1; 0 is exact doubling)
+    retryJitter: 0.25,          // Each wait varies by up to this fraction either way (0 up to, not including, 1; 0 is exact doubling)
     channelRetryMaxInterval: 60000 // Ceiling for the channel create retry wait
   },
   channel: {
@@ -654,9 +655,12 @@ A channel that is down but not closed keeps the message cached until it is alive
   connection is up. The wait grows with each consecutive failure and carries jitter: with the
   defaults it is about 1.5 to 2.5 s, then 3 to 5, 6 to 10, 12 to 20, 24 to 40, and 36 to 60 s
   from the sixth failure on (`channelRetryMaxInterval`, default 60000 ms, is never exceeded).
-  The first wait is never below `reconnectInterval`. The count starts over only after a create
-  that has stayed up 30 s; a channel that keeps closing keeps backing off. There is no cap on the number of attempts and only one retry is pending at a time;
-  reading `alive` meanwhile does not start another create. While the connection is down,
+  The lowest possible wait n is `reconnectInterval` times 2^(n-1), up to the cap, and no wait
+  is below `reconnectInterval`. Only a failed create waits: a channel the broker closes after a
+  successful create is created again on the next `alive` read with no wait. The count starts
+  over only after a create that has stayed up 30 s, so a channel whose creates keep failing
+  after short successes keeps backing off. There is no cap on the number of attempts and only
+  one retry is pending at a time; reading `alive` meanwhile does not start another create. While the connection is down,
   reading `alive` starts no create: the connection re-creates its channels when it reconnects.
   `close()` cancels a pending retry.
 
