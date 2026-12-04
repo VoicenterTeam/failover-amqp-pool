@@ -339,9 +339,10 @@ declare namespace AMQPPool {
         downMs?: number,
         /** Return to main once it has had an alive channel without a break for this long, ms
          *  (default 60000). A failover within this long of a return doubles the next wait, up
-         *  to 16 times this. The wait is this again once a main connection closes and connects
-         *  again (a broker restart); a main connection's first connect, and a channel
-         *  re-created on a connection that stayed up, leave it as it was. */
+         *  to 16 times this. A main connection that closes and connects again (a broker
+         *  restart) starts this over: the wait is this again, and only a return after the
+         *  reconnect counts toward the doubling. A main connection's first connect, a channel
+         *  re-created on a connection that stayed up, and a backup reconnect change nothing. */
         returnAfterMs?: number
     }
 

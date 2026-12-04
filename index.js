@@ -717,8 +717,8 @@ class AMQPPool extends EventEmitter {
 
   // Moves publishing to the backup. A failover soon after a return doubles the next return's
   // wait (up to 16 x returnAfterMs): the return was a trial that main failed. After main was in
-  // use for returnAfterMs, or once a main connection reconnects after a drop, the wait is
-  // returnAfterMs again.
+  // use for returnAfterMs the wait is returnAfterMs again. A main connection that reconnects
+  // after a drop starts this over: the wait is returnAfterMs and no earlier return counts.
   #failover(reason, now, options, alerts, extra) {
     const base = options.returnAfterMs;
     const quick = this.#returnedAt !== null && now - this.#returnedAt < base;
@@ -909,22 +909,24 @@ class AMQPPool extends EventEmitter {
     this.#assertRunning();
     let connection = new Connection(url, connectionConfig);
     if (this.#isBackup(connection)) this.#backed = true;
+    // A main connection back after a drop (a broker restart) starts the trial state over
+    // (#116): the return wait is returnAfterMs, and no earlier return counts as a trial. Its
+    // first connect does not. Wired before the app's listeners, whose throw would skip it.
+    if (!this.#isBackup(connection)) {
+      this.#wire(connection, 'close', () => this.#dropped.add(connection));
+      this.#wire(connection, 'connection', () => {
+        if (this.#dropped.delete(connection) && this.#returnWait !== null) {
+          this.#returnWait = this.#failoverOptions().returnAfterMs;
+          this.#returnedAt = null;
+        }
+      });
+    }
     this.#forward(connection, [
       ['close', () => connection.safeUrl],
       ['error'],
       ['info'],
       ['connection', () => connection.safeUrl]
     ]);
-    // a main connection back after a drop (a broker restart) sets the return wait back to
-    // returnAfterMs (#116); its first connect does not
-    if (!this.#isBackup(connection)) {
-      this.#wire(connection, 'close', () => this.#dropped.add(connection));
-      this.#wire(connection, 'connection', () => {
-        if (this.#dropped.delete(connection) && this.#returnWait !== null) {
-          this.#returnWait = this.#failoverOptions().returnAfterMs;
-        }
-      });
-    }
     for (const event of ['close', 'connection', 'error']) {
       this.#wire(connection, event, () => this.#watch());
     }
