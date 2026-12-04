@@ -148,6 +148,28 @@ test('the first connect of a main connection keeps the doubled wait', async t =>
   await returnsAt(r, at, 4000);
 });
 
+test('the first connect of a main connection keeps the trial: a quick failover still doubles',
+  async t => {
+    const base = 10000;
+    // m2 is down from the start and retries every 500 ms
+    const m2 = entry('m2');
+    Object.assign(m2.connection, { reconnectInterval: 500, reconnectMaxInterval: 500,
+      retryJitter: 0 });
+    const r = rig(t, [entry('m1'), m2,
+      entry('bk', { backup: true, failover: { nacks: 2, returnAfterMs: base } })],
+    { down: ['m2'] });
+    await turns(10);
+    await r.nacks('m1');
+    await returnsAt(r, failovers(r).at(-1).at, base);
+    const trial = returns(r).at(-1).at;
+    await r.restore('m2');
+    assert.strictEqual(r.hosts.m2.conns.length, 1, 'm2 connected once');
+    await r.nacks('m1');
+    assert.strictEqual(failovers(r).length, 2);
+    assert.ok(failovers(r).at(-1).at - trial < base, 'the failover is within base of the return');
+    await returnsAt(r, failovers(r).at(-1).at, 2 * base);
+  });
+
 test('a backup connection that drops and reconnects keeps the doubled wait', async t => {
   // bk2 retries every 500 ms; bk1 stays up, so publishing stays on the backup
   const bk2 = entry('bk2', { backup: true });

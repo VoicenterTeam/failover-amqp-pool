@@ -13,6 +13,26 @@ A robust AMQP client with connection pooling, automatic failover, and Winston tr
 - Configurable queue and exchange settings
 - Flexible message consumption patterns
 
+## Changes in 4.3.1
+
+A fix for publishers with a backup broker. No option or default changes from 4.3.0.
+
+- **The return to main starts over after a broker restart** (#116, #117). In 4.3.0 a main
+  connection that closed and connected again kept the trial-return wait, which may have doubled up
+  to 16 times `returnAfterMs`. Now that reconnect starts the trial state over: publishing returns
+  `returnAfterMs` after main is alive again, and a return before the reconnect no longer counts
+  toward the doubling.
+  - **Measured** in the #108 stall rig, with the default `returnAfterMs` of 60 s: 4.3.0 returned
+    247 s after the broker came back, 4.3.1 71.4 s (60.0 s after the publisher's reconnect).
+  - **What does not start it over:** a main connection's first connect, a channel re-created on a
+    main connection that stayed up, and a backup connection that reconnects.
+  - **Several main connections:** any one of them that closes and connects again starts it over,
+    even while another stays connected.
+  - **Unchanged:** while main stays connected and keeps nacking, each return still waits twice as
+    long, up to 16 times. See [Backup broker (publishing only)](#backup-broker-publishing-only).
+- **`test/stall-rig/`** (#118): the manual broker-stall rig from #108. `npm test` does not run it,
+  and it is not in the package.
+
 ## Changes in 4.3.0
 
 Reconnect timing changes for every user. Read the first point before you upgrade.
@@ -603,10 +623,10 @@ main has stayed in use for `returnAfterMs` with no failover, the wait is `return
 A main connection that closes and connects again, as after a broker restart, starts the trial
 state over. The wait is `returnAfterMs` again, and only a return after the reconnect counts as a
 trial. If publishing is on the backup, it returns `returnAfterMs` after main's channel is alive
-on the new connection. If it is on main, the next failover waits `returnAfterMs`, however soon it
-comes after the last return. A main connection's first connect, a channel re-created on a main
-connection that stayed up, and a backup connection that reconnects leave the trial state as it
-was.
+on the new connection. If it is on main, the return after the next failover waits
+`returnAfterMs`, however soon that failover comes after the last return. A main connection's first
+connect, a channel re-created on a main connection that stayed up, and a backup connection that
+reconnects leave the trial state as it was.
 
 **Messages stay on the backup.** What was published on the backup stays in its queues after the
 return, and the `'publisher return'` alert says so. Moving it back is a shovel on the broker,
