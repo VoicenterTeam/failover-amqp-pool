@@ -600,6 +600,14 @@ channels open), so a return is a trial. If the next failover comes within `retur
 return, the next return waits twice as long, and so on up to 16 times `returnAfterMs`. After
 main has stayed in use for `returnAfterMs` with no failover, the wait is `returnAfterMs` again.
 
+A main connection that closes and connects again, as after a broker restart, starts the trial
+state over. The wait is `returnAfterMs` again, and only a return after the reconnect counts as a
+trial. If publishing is on the backup, it returns `returnAfterMs` after main's channel is alive
+on the new connection. If it is on main, the next failover waits `returnAfterMs`, however soon it
+comes after the last return. A main connection's first connect, a channel re-created on a main
+connection that stayed up, and a backup connection that reconnects leave the trial state as it
+was.
+
 **Messages stay on the backup.** What was published on the backup stays in its queues after the
 return, and the `'publisher return'` alert says so. Moving it back is a shovel on the broker,
 outside this package.
