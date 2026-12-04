@@ -2,17 +2,22 @@
 // needs no credentials. Times are seconds after the storm started, or after the consumer
 // started for a run with no storm. If the broker's management API never answered after the
 // restart, events.txt has no "broker management API answers again" mark and the run has no
-// "broker back" time: the fields that depend on it are null.
+// "broker back" time: the fields that depend on it are null. A "did not answer" mark is
+// not read as the broker coming back.
 const fs = require('fs'), path = require('path');
 const d = process.argv[2];
 const rd = (f) => { try { return fs.readFileSync(path.join(d, f), 'utf8'); } catch { return ''; } };
-const marks = {};
-for (const l of rd('events.txt').trim().split('\n')) {
+// event marks: epoch time, then the label. A mark is found by its whole label, or by the label
+// followed by a space and detail ("consumer start pool=..."), so "broker management API did not
+// answer" is never read as "broker management API answers again".
+const lines = rd('events.txt').trim().split('\n').filter(Boolean).map((l) => {
   const i = l.indexOf(' ');
-  marks[l.slice(i + 1).split(' ').slice(0, 2).join(' ')] = Number(l.slice(0, i));
-}
-const storm = marks['storm start'], restart = marks['broker restart'], back = marks['broker management'];
-const t0 = storm ?? marks['consumer start'];
+  return { t: Number(l.slice(0, i)), label: l.slice(i + 1) };
+});
+const mark = (p) => lines.find((e) => e.label === p || e.label.startsWith(p + ' '))?.t;
+const storm = mark('storm start'), restart = mark('broker restart');
+const back = mark('broker management API answers again');
+const t0 = storm ?? mark('consumer start');
 const rel = (t) => +(t - t0).toFixed(1);
 const evs = rd('events.jsonl').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const ticks = rd('tick.txt').trim().split('\n').filter((l) => !l.startsWith('FINAL')).map((l) => {

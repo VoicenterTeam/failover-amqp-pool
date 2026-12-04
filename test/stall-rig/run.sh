@@ -47,9 +47,12 @@ rcurl "$api/whoami" >/dev/null || { echo "main broker management API does not an
 mkdir -p "$out" || exit 2
 ev() { echo "$(date +%s.%N) $*" | tee -a "$out/events.txt"; }
 
-monpid=
+monpid= napid=
+# nap N: a sleep run as a job and waited for, so a TERM or INT to this script runs the trap at once
+nap() { sleep "$1" & napid=$!; wait $napid; napid=; }
 cleanup() {
   [ -n "$monpid" ] && kill "$monpid" 2>/dev/null
+  [ -n "$napid" ] && kill "$napid" 2>/dev/null
   local c
   for c in c p s d; do
     if [ -n "$(timeout 20 docker ps -q --filter "name=^$prefix-$c-$name\$" 2>/dev/null)" ]; then
@@ -96,7 +99,7 @@ ev "consumer start pool=$pdesc pub=$PUB cons_backup=${CONS_BACKUP:-0} pub_backup
 timeout -k 10 "$limit" bash "$slot" docker run --rm --name "$prefix-c-$name" "${me[@]}" "${common[@]}" "${cb[@]}" \
   "$nodeimg" node /s/consumer.js /out > "$out/consumer-container.log" 2>&1 &
 cpid=$!
-sleep 15
+nap 15
 need_up "$prefix-c-$name" "$out/tick.txt"
 ev "publisher start rate=$RATE"
 if [ "$PUB" = pool ]; then
@@ -108,12 +111,12 @@ else
 fi
 ppid=$!
 need_up "$prefix-p-$name"
-sleep "$A"
+nap "$A"
 if [ "$STORM" = 1 ]; then
   ev "storm start $STORM_COUNT connections in 30 s, failed ones retried every 0.5 s"
   timeout -k 10 "$limit" bash "$slot" docker run --rm --name "$prefix-s-$name" "${common[@]}" -e STORM_RETRY=1 \
     "$nodeimg" node /s/storm.js "$STORM_COUNT" 30 120 > "$out/storm.txt" 2>&1 &
-  sleep "$HOLD"
+  nap "$HOLD"
   timeout 60 docker exec "$main" rabbitmqctl list_queues name consumers messages state > "$out/queues-before-restart.txt" 2>&1
   timeout 60 docker exec "$main" rabbitmqctl list_connections name state channels 2>&1 | grep -v storm | head -20 > "$out/conns-before-restart.txt"
   ev "broker restart"
@@ -123,7 +126,7 @@ if [ "$STORM" = 1 ]; then
   if [ "$back" = 1 ]; then ev "broker management API answers again"
   else ev "broker management API did not answer"; fi
 fi
-sleep "$E"
+nap "$E"
 ev "publisher stop"
 timeout 30 docker kill -s TERM "$prefix-p-$name" >/dev/null 2>&1
 for _ in $(seq 30); do kill -0 $ppid 2>/dev/null || break; sleep 1; done
@@ -132,7 +135,7 @@ if kill -0 $ppid 2>/dev/null; then
   timeout 30 docker kill "$prefix-p-$name" >/dev/null 2>&1
 fi
 wait $ppid 2>/dev/null
-sleep 15
+nap 15
 ev "consumer stop"
 timeout 30 docker kill -s TERM "$prefix-c-$name" >/dev/null 2>&1
 for _ in $(seq 30); do kill -0 $cpid 2>/dev/null || break; sleep 1; done
