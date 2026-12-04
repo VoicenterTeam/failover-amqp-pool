@@ -14,6 +14,8 @@ if [ -z "${RIG_USER:-}" ] || [ -z "${RIG_PASS:-}" ]; then
   exit 2
 fi
 export RIG_USER RIG_PASS
+# the broker reads its default user from these; -e NAME below keeps the password off the command line
+export RABBITMQ_DEFAULT_USER=$RIG_USER RABBITMQ_DEFAULT_PASS=$RIG_PASS
 net=${RIG_NETWORK:-stall107}
 main=${RIG_MAIN:-stall107-rabbit} backup=${RIG_BACKUP:-stall107-backup}
 main_alias=${RIG_MAIN_ALIAS:-vsrig-rabbit} backup_alias=${RIG_BACKUP_ALIAS:-vsrig-backup}
@@ -34,12 +36,12 @@ timeout 20 docker network inspect "$net" >/dev/null 2>&1 || timeout 60 docker ne
 # attached: slot.sh stays in the foreground of its own background job, its output in a log
 nohup bash "$slot" docker run --name "$main" --hostname "$main" --network "$net" \
   --network-alias "$main_alias" --ulimit nofile=1024:524288 \
-  -e RABBITMQ_DEFAULT_USER="$RIG_USER" -e RABBITMQ_DEFAULT_PASS="$RIG_PASS" \
+  -e RABBITMQ_DEFAULT_USER -e RABBITMQ_DEFAULT_PASS \
   -e RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="-rabbit collect_statistics_interval 1000" \
   -p "127.0.0.1:$main_mgmt:15672" "$image" > "$logs/$main.log" 2>&1 &
 nohup bash "$slot" docker run --name "$backup" --hostname "$backup" --network "$net" \
   --network-alias "$backup_alias" \
-  -e RABBITMQ_DEFAULT_USER="$RIG_USER" -e RABBITMQ_DEFAULT_PASS="$RIG_PASS" \
+  -e RABBITMQ_DEFAULT_USER -e RABBITMQ_DEFAULT_PASS \
   -e RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="-rabbit collect_statistics_interval 1000" \
   -p "127.0.0.1:$backup_mgmt:15672" "$image" > "$logs/$backup.log" 2>&1 &
 

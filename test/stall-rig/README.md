@@ -25,7 +25,8 @@ handler's. The publisher is either `amqplib-pub.js` (plain amqplib with confirms
 
 - Docker, and `$HOME/ci-box/tests/slot.sh` (set `RIG_SLOT` for another path).
   Every container goes through it.
-- `curl`, `timeout` and `node` on the host.
+- `curl`, `timeout` and Node 18 or newer on the host (`mon.js` uses `fetch` and
+  `AbortSignal.timeout`).
 - Credentials for the throwaway brokers, from the environment only. Pick your own values:
 
       export RIG_USER=<broker user>
@@ -90,7 +91,10 @@ the queue names.
 
 Each run folder holds:
 
-- `events.txt`: epoch time and a label for each phase mark, and the pool version.
+- `events.txt`: epoch time and a label for each phase mark, and the pool version. If the main
+  broker's management API does not answer within 120 s of the restart, the mark is "broker
+  management API did not answer" and `analyze.js` has no "broker back" time. A run that is
+  interrupted or fails to start a container ends with an "interrupted" or an error mark.
 - `limits.txt`: the main broker's descriptor and socket limits at the start.
 - `mon.txt`: once a second, from the management API, the connection count and for each
   handler queue `messages,ack,deliver,redeliver,consumers,publish,state`.
@@ -102,6 +106,8 @@ Each run folder holds:
   state`, and a `FINAL` line.
 - `pub-events.jsonl`, `pub-tick.txt` (pool publisher): the pool's events, and once a second
   `t seq published dropped cached unconfirmed_at_stop side`. `side` is `main` or `backup`.
+  `seq` is the count of distinct messages. `published` counts every publish, resends included,
+  so it can be higher (one run: 36685 published against seq 36625).
 - `storm.txt`: the storm's progress and its final counts.
 - `queues-before-restart.txt`, `conns-before-restart.txt`: the broker's own view just before
   the restart.

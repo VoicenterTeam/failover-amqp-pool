@@ -1,6 +1,8 @@
 // node analyze.js <runDir>: the numbers of one run.sh run, as JSON. It reads files only, so it
 // needs no credentials. Times are seconds after the storm started, or after the consumer
-// started for a run with no storm.
+// started for a run with no storm. If the broker's management API never answered after the
+// restart, events.txt has no "broker management API answers again" mark and the run has no
+// "broker back" time: the fields that depend on it are null.
 const fs = require('fs'), path = require('path');
 const d = process.argv[2];
 const rd = (f) => { try { return fs.readFileSync(path.join(d, f), 'utf8'); } catch { return ''; } };
