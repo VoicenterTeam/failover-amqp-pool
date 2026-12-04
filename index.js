@@ -157,6 +157,7 @@ class AMQPPool extends EventEmitter {
   #mainDownSince = null;     // since when no main channel has been alive
   #mainAliveSince = null;    // since when one has, without a break
   #returnWait = null;        // how long main must stay alive before the next return, ms
+  #dropped = new WeakSet();  // main connections that closed and have not connected again
   #returnedAt = null;
   #backupDownAt = null;      // when the last return was 'backup down': it was no trial
   #channelDown = new Map();  // channel -> when it went down
@@ -716,7 +717,8 @@ class AMQPPool extends EventEmitter {
 
   // Moves publishing to the backup. A failover soon after a return doubles the next return's
   // wait (up to 16 x returnAfterMs): the return was a trial that main failed. After main was in
-  // use for returnAfterMs the wait is returnAfterMs again.
+  // use for returnAfterMs, or once a main connection reconnects after a drop, the wait is
+  // returnAfterMs again.
   #failover(reason, now, options, alerts, extra) {
     const base = options.returnAfterMs;
     const quick = this.#returnedAt !== null && now - this.#returnedAt < base;
@@ -913,6 +915,16 @@ class AMQPPool extends EventEmitter {
       ['info'],
       ['connection', () => connection.safeUrl]
     ]);
+    // a main connection back after a drop (a broker restart) sets the return wait back to
+    // returnAfterMs (#116); its first connect does not
+    if (!this.#isBackup(connection)) {
+      this.#wire(connection, 'close', () => this.#dropped.add(connection));
+      this.#wire(connection, 'connection', () => {
+        if (this.#dropped.delete(connection) && this.#returnWait !== null) {
+          this.#returnWait = this.#failoverOptions().returnAfterMs;
+        }
+      });
+    }
     for (const event of ['close', 'connection', 'error']) {
       this.#wire(connection, event, () => this.#watch());
     }
